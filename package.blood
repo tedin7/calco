@@ -1,0 +1,7 @@
+/// Pure-Blood technical and legacy format toolkit: DXF, STL, OBJ, DBF, and RTF.
+Package {
+    name: "legacy_fmt"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+}

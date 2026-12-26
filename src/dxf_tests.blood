@@ -1,0 +1,121 @@
+/// Unit tests for ASCII DXF parsing, bounding box, stats JSON, SVG output, round-trip writing, and bounds.
+namespace legacy_fmt.dxf_tests;
+
+priv fn sample_dxf() -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("0\r\nSECTION\r\n2\r\nHEADER\r\n")
+    b.push_str("9\r\n$$ACADVER\r\n1\r\nAC1027\r\n")
+    b.push_str("9\r\n$$INSUNITS\r\n70\r\n4\r\n")
+    b.push_str("0\r\nENDSEC\r\n")
+    // Ignored unknown section
+    b.push_str("0\r\nSECTION\r\n2\r\nTABLES\r\n0\r\nTABLE\r\n2\r\nLAYER\r\n0\r\nENDTAB\r\n0\r\nENDSEC\r\n")
+    // ENTITIES
+    b.push_str("0\r\nSECTION\r\n2\r\nENTITIES\r\n")
+    // LINE on layer Walls
+    b.push_str("  0\r\nLINE\r\n  8\r\nWalls\r\n10\r\n0\r\n20\r\n0\r\n11\r\n100\r\n21\r\n0\r\n")
+    // Closed LWPOLYLINE with bulge on layer Walls
+    b.push_str("0\r\nLWPOLYLINE\r\n8\r\nWalls\r\n90\r\n4\r\n70\r\n1\r\n")
+    b.push_str("10\r\n10\r\n20\r\n10\r\n42\r\n0.5\r\n")
+    b.push_str("10\r\n50\r\n20\r\n10\r\n")
+    b.push_str("10\r\n50\r\n20\r\n40\r\n")
+    b.push_str("10\r\n10\r\n20\r\n40\r\n")
+    // Classic POLYLINE / VERTEX / SEQEND
+    b.push_str("0\r\nPOLYLINE\r\n8\r\nOutline\r\n70\r\n0\r\n")
+    b.push_str("0\r\nVERTEX\r\n10\r\n0\r\n20\r\n50\r\n")
+    b.push_str("0\r\nVERTEX\r\n10\r\n25\r\n20\r\n60\r\n")
+    b.push_str("0\r\nSEQEND\r\n")
+    // CIRCLE
+    b.push_str("0\r\nCIRCLE\r\n8\r\nHoles\r\n10\r\n50\r\n20\r\n50\r\n40\r\n10\r\n")
+    // ARC
+    b.push_str("0\r\nARC\r\n8\r\nHoles\r\n10\r\n0\r\n20\r\n0\r\n40\r\n20\r\n50\r\n0\r\n51\r\n180\r\n")
+    // Unknown entity ignored cleanly
+    b.push_str("0\r\nHATCH\r\n8\r\nIgnore\r\n10\r\n9999\r\n20\r\n9999\r\n")
+    // TEXT with XML characters
+    b.push_str("0\r\nTEXT\r\n8\r\nLabels\r\n10\r\n5\r\n20\r\n15\r\n40\r\n4\r\n1\r\nA < B & C\r\n")
+    // MTEXT with formatting codes
+    b.push_str("0\r\nMTEXT\r\n8\r\nLabels\r\n10\r\n5\r\n20\r\n25\r\n40\r\n3\r\n1\r\n{\\fArial;\\C1;Hello\\PWorld}\r\n")
+    b.push_str("0\r\nENDSEC\r\n0\r\nEOF\r\n")
+    b.into_str()?
+}
+
+test "dxf parse all entities and bbox" {
+    let doc = legacy_fmt.dxf.parse_dxf(sample_dxf()?)?
+    assert doc.version == "AC1027"
+    assert doc.units == 4
+    assert doc.entities.len() == 7
+    assert doc.bbox.valid
+    assert std.f64.abs(doc.bbox.min_x - (-20.0)) < 0.001
+    assert std.f64.abs(doc.bbox.min_y - 0.0) < 0.001
+    assert std.f64.abs(doc.bbox.max_x - 100.0) < 0.001
+    assert std.f64.abs(doc.bbox.max_y - 60.0) < 0.001
+    assert std.f64.abs(legacy_fmt.dxf.bbox_width(doc.bbox) - 120.0) < 0.001
+    assert std.f64.abs(legacy_fmt.dxf.bbox_height(doc.bbox) - 60.0) < 0.001
+}
+
+test "dxf stats json includes counts layers and bbox" {
+    let doc = legacy_fmt.dxf.parse_dxf(sample_dxf()?)?
+    let json = legacy_fmt.dxf.stats_json(doc)?
+    assert std.text.contains(json, "\"version\":\"AC1027\"")
+    assert std.text.contains(json, "\"units\":4")
+    assert std.text.contains(json, "\"total_entities\":7")
+    assert std.text.contains(json, "\"line\":1")
+    assert std.text.contains(json, "\"lwpolyline\":1")
+    assert std.text.contains(json, "\"polyline\":1")
+    assert std.text.contains(json, "\"circle\":1")
+    assert std.text.contains(json, "\"arc\":1")
+    assert std.text.contains(json, "\"text\":1")
+    assert std.text.contains(json, "\"mtext\":1")
+    assert std.text.contains(json, "\"Walls\":2")
+    assert std.text.contains(json, "\"Holes\":2")
+    assert std.text.contains(json, "\"Labels\":2")
+    assert std.text.contains(json, "\"Outline\":1")
+    assert std.text.contains(json, "\"width\":120")
+}
+
+test "dxf to_svg y-flip viewbox arc and escaping" {
+    let doc = legacy_fmt.dxf.parse_dxf(sample_dxf()?)?
+    let svg = legacy_fmt.dxf.to_svg(doc)?
+    assert std.text.contains(svg, "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"")
+    assert std.text.contains(svg, "<line ")
+    assert std.text.contains(svg, "<circle ")
+    assert std.text.contains(svg, " A ")
+    assert std.text.contains(svg, " Z\"")
+    assert std.text.contains(svg, "A &lt; B &amp; C")
+    assert std.text.contains(svg, "Hello World")
+    assert !std.text.contains(svg, "\\fArial")
+    // Line y=0 with max_y=60 flips to y1="60" y2="60"
+    assert std.text.contains(svg, "y1=\"60\" x2=\"100\" y2=\"60\"")
+    assert std.text.contains(svg, "</svg>")
+}
+
+test "dxf round trip writer preserves entities and bbox" {
+    let doc1 = legacy_fmt.dxf.parse_dxf(sample_dxf()?)?
+    let written = legacy_fmt.dxf.write_dxf(doc1)?
+    let doc2 = legacy_fmt.dxf.parse_dxf(written)?
+    assert doc2.version == "AC1027"
+    assert doc2.units == 4
+    assert doc2.entities.len() == 7
+    assert std.f64.abs(doc2.bbox.min_x - doc1.bbox.min_x) < 0.001
+    assert std.f64.abs(doc2.bbox.max_x - doc1.bbox.max_x) < 0.001
+    assert std.f64.abs(doc2.bbox.min_y - doc1.bbox.min_y) < 0.001
+    assert std.f64.abs(doc2.bbox.max_y - doc1.bbox.max_y) < 0.001
+}
+
+test "dxf rejects invalid group code" {
+    let failed = false
+    try {
+        let _ = legacy_fmt.dxf.parse_dxf("not_a_code\nVALUE\n")?
+    } catch {
+        legacy_fmt.common.FormatError { .. } => failed = true,
+    }
+    assert failed
+}
+
+test "dxf empty doc produces valid svg and invalid bbox" {
+    let doc = legacy_fmt.dxf.parse_dxf("0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n")?
+    assert doc.entities.len() == 0
+    assert !doc.bbox.valid
+    let svg = legacy_fmt.dxf.to_svg(doc)?
+    assert std.text.contains(svg, "<svg ")
+    assert std.text.contains(svg, "</svg>")
+}

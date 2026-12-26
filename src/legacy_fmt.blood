@@ -1,0 +1,54 @@
+/// Pure-Blood technical and legacy format toolkit: DXF, STL, OBJ, DBF, and RTF.
+///
+/// All modules are pure (`caps: []`), zero-`unsafe`, bounded against malicious inputs,
+/// and use keyed `std.SecureMap` for untrusted string keys.
+namespace legacy_fmt;
+
+
+/// Parses an ASCII DXF string and renders it as a standalone SVG with Y-flip and padded viewBox.
+pub fn dxf_to_svg(input: str) -> str fails { legacy_fmt.common.FormatError } {
+    let doc = legacy_fmt.dxf.parse_dxf(input)?
+    legacy_fmt.dxf.to_svg(doc)?
+}
+
+/// Parses an ASCII DXF string and returns summary statistics as JSON.
+pub fn dxf_stats_json(input: str) -> str fails { legacy_fmt.common.FormatError } {
+    let doc = legacy_fmt.dxf.parse_dxf(input)?
+    legacy_fmt.dxf.stats_json(doc)?
+}
+
+/// Inspects a Binary STL, ASCII STL, or Wavefront OBJ byte slice and returns mesh metrics as JSON.
+pub fn mesh_inspect_json(data: [u8]) -> str fails { legacy_fmt.common.FormatError } {
+    let mesh = legacy_fmt.mesh3d.parse_auto(data)?
+    legacy_fmt.mesh3d.metrics_json(legacy_fmt.mesh3d.compute_metrics(mesh))?
+}
+
+/// Converts a Binary or ASCII STL byte slice to Wavefront `.obj` text.
+pub fn stl_to_obj(data: [u8]) -> str fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.mesh3d.stl_to_obj(data)?
+}
+
+/// Converts Wavefront `.obj` text to Binary STL bytes.
+pub fn obj_to_stl(input: str) -> Vec<u8> fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.mesh3d.obj_to_stl_binary(input)?
+}
+
+/// Parses a binary dBASE III/IV/V (`.dbf`) byte slice and exports RFC 4180 CSV with UTF-8 BOM.
+pub fn dbf_to_csv(data: [u8], include_deleted: bool) -> str fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.dbf.dbf_to_csv(data, include_deleted)?
+}
+
+/// Parses a binary dBASE III/IV/V (`.dbf`) byte slice and exports typed JSON.
+pub fn dbf_to_json(data: [u8], include_deleted: bool) -> str fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.dbf.dbf_to_json(data, include_deleted)?
+}
+
+/// Converts an RTF document string to plain UTF-8 text.
+pub fn rtf_to_text(input: str) -> str fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.rtf.to_text(input)?
+}
+
+/// Converts an RTF document string to safe escaped HTML.
+pub fn rtf_to_html(input: str) -> str fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.rtf.to_html(input)?
+}

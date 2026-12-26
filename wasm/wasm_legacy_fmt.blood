@@ -1,0 +1,131 @@
+/// WebAssembly and C ABI entry points over pure `legacy_fmt`.
+///
+/// Buffer convention for conversion exports:
+/// - Returns `>= 0`: number of bytes written into `out`.
+/// - Returns `-1`: invalid UTF-8 input.
+/// - Returns `-2`: format parse/encoding error.
+/// - Returns `-3`: caller output buffer too small.
+/// - Returns `-4`: output length exceeds `i32` max.
+namespace wasm_legacy_fmt;
+
+extern service BloodRt {
+    fn alloc_raw(size: std.ffi.CSize, align: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "blood_alloc";
+    fn free_raw(ptr: Option<std.ffi.MutPtr<u8>>, size: std.ffi.CSize) = "blood_free";
+}
+
+priv fn write_bytes_out(src: [u8], mut out: [u8]) -> i32 {
+    if src.len() > 2147483647 {
+        return -4
+    }
+    if src.len() > out.len() {
+        return -3
+    }
+    let _ = std.slice.copy_bytes(mut out, src)
+    src.len().to_i32()
+}
+
+priv fn write_str_out(s: str, mut out: [u8]) -> i32 {
+    let n = s.len()
+    if n > 2147483647 {
+        return -4
+    }
+    if n > out.len() {
+        return -3
+    }
+    let i: u64 = 0
+    while i < n {
+        out[i] = std.text.byte(s, i)
+        i = i + 1
+    }
+    n.to_i32()
+}
+
+/// Allocates `size` bytes (16-byte aligned) using the Blood runtime allocator.
+@export("alloc")
+pub fn alloc(size: u32) -> Option<std.ffi.MutPtr<u8>> {
+    if size == 0 {
+        return Option.None
+    }
+    provide { BloodRt } {
+        BloodRt.alloc_raw(std.ffi.CSize.from_u64(size.to_u64()), std.ffi.CSize.from_u64(16))
+    }
+}
+
+/// Releases a buffer previously returned by `alloc`.
+@export("dealloc")
+pub fn dealloc(ptr: Option<std.ffi.MutPtr<u8>>, size: u32) {
+    if size == 0 {
+        return
+    }
+    provide { BloodRt } {
+        BloodRt.free_raw(ptr, std.ffi.CSize.from_u64(size.to_u64()))
+    }
+}
+
+/// Converts ASCII DXF input bytes to SVG bytes written into `out`.
+@export("dxf_to_svg")
+pub fn dxf_to_svg(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => return -1 }
+    let svg = try { legacy_fmt.dxf_to_svg(text)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_str_out(svg, mut out)
+}
+
+/// Parses ASCII DXF input bytes and writes summary statistics JSON into `out`.
+@export("dxf_stats_json")
+pub fn dxf_stats_json(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => return -1 }
+    let json = try { legacy_fmt.dxf_stats_json(text)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_str_out(json, mut out)
+}
+
+/// Inspects Binary STL, ASCII STL, or Wavefront OBJ input bytes and writes metrics JSON into `out`.
+@export("mesh_inspect_json")
+pub fn mesh_inspect_json(input: [u8], mut out: [u8]) -> i32 {
+    let json = try { legacy_fmt.mesh_inspect_json(input)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_str_out(json, mut out)
+}
+
+/// Converts Binary or ASCII STL bytes to Wavefront OBJ text written into `out`.
+@export("stl_to_obj")
+pub fn stl_to_obj(input: [u8], mut out: [u8]) -> i32 {
+    let obj = try { legacy_fmt.stl_to_obj(input)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_str_out(obj, mut out)
+}
+
+/// Converts Wavefront OBJ UTF-8 bytes to Binary STL bytes written into `out`.
+@export("obj_to_stl")
+pub fn obj_to_stl(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => return -1 }
+    let stl = try { legacy_fmt.obj_to_stl(text)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_bytes_out(stl.view_of(), mut out)
+}
+
+/// Parses binary DBF bytes and writes RFC 4180 UTF-8 BOM CSV into `out`.
+@export("dbf_to_csv")
+pub fn dbf_to_csv(input: [u8], include_deleted: u32, mut out: [u8]) -> i32 {
+    let csv = try { legacy_fmt.dbf_to_csv(input, include_deleted != 0)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_str_out(csv, mut out)
+}
+
+/// Parses binary DBF bytes and writes typed JSON into `out`.
+@export("dbf_to_json")
+pub fn dbf_to_json(input: [u8], include_deleted: u32, mut out: [u8]) -> i32 {
+    let json = try { legacy_fmt.dbf_to_json(input, include_deleted != 0)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_str_out(json, mut out)
+}
+
+/// Converts RTF input bytes to plain UTF-8 text written into `out`.
+@export("rtf_to_text")
+pub fn rtf_to_text(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => return -1 }
+    let plain = try { legacy_fmt.rtf_to_text(text)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_str_out(plain, mut out)
+}
+
+/// Converts RTF input bytes to safe escaped HTML written into `out`.
+@export("rtf_to_html")
+pub fn rtf_to_html(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { std.text.from_utf8_slice(input)? } catch { std.Malformed { .. } => return -1 }
+    let html = try { legacy_fmt.rtf_to_html(text)? } catch { legacy_fmt.common.FormatError { .. } => return -2 }
+    write_str_out(html, mut out)
+}

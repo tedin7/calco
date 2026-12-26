@@ -1,0 +1,36 @@
+/// Unit tests for shared binary readers, CP1252 decoding, XML/JSON escaping, and decimal formatting.
+namespace legacy_fmt.common_tests;
+
+test "common le readers round trip" {
+    let out = std.bytes.Bytes.new()
+    out.push_u16_le(0x1234)
+    out.push_u32_le(0x89ABCDEF)
+    legacy_fmt.common.push_f32_le(mut out, 3.5)
+    let v = out.view_of()
+    assert legacy_fmt.common.read_u16_le(v, 0)? == 0x1234
+    assert legacy_fmt.common.read_u32_le(v, 2)? == 0x89ABCDEF
+    assert std.f64.abs(legacy_fmt.common.read_f32_le(v, 6)?.to_f64() - 3.5) < 0.00001
+}
+
+test "common cp1252 table covers 0x80..0x9F punctuation and euro" {
+    assert legacy_fmt.common.cp1252_byte_to_scalar(0x80) == 0x20AC
+    assert legacy_fmt.common.cp1252_byte_to_scalar(0x85) == 0x2026
+    assert legacy_fmt.common.cp1252_byte_to_scalar(0x93) == 0x201C
+    assert legacy_fmt.common.cp1252_byte_to_scalar(0x94) == 0x201D
+    assert legacy_fmt.common.cp1252_byte_to_scalar(0x96) == 0x2013
+    assert legacy_fmt.common.cp1252_byte_to_scalar(0x97) == 0x2014
+    assert legacy_fmt.common.cp1252_byte_to_scalar(0x99) == 0x2122
+    assert legacy_fmt.common.cp1252_byte_to_scalar(0xE9) == 0x00E9
+}
+
+test "common xml and json escaping" {
+    assert legacy_fmt.common.xml_escape("<a b=\"1\" c='2'>&</a>") == "&lt;a b=&quot;1&quot; c=&#39;2&#39;&gt;&amp;&lt;/a&gt;"
+    assert legacy_fmt.common.json_escape("a\"b\\c\n\t") == "\"a\\\"b\\\\c\\n\\t\""
+}
+
+test "common format_f64 clean decimals without scientific notation" {
+    assert legacy_fmt.common.format_f64(-0.0) == "0"
+    assert legacy_fmt.common.format_f64(42.0) == "42"
+    assert legacy_fmt.common.format_f64(12.5000) == "12.5"
+    assert legacy_fmt.common.format_f64(0.0001) == "0.0001"
+}

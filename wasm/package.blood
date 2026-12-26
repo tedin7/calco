@@ -1,0 +1,11 @@
+/// Exported WebAssembly and C ABI entry points over pure `legacy_fmt`.
+Package {
+    name: "wasm_legacy_fmt"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "legacy_fmt" }
+    ]
+    ffi: Ffi { symbols: ["blood_alloc", "blood_free", "alloc", "dealloc", "dxf_to_svg", "dxf_stats_json", "mesh_inspect_json", "stl_to_obj", "obj_to_stl", "dbf_to_csv", "dbf_to_json", "rtf_to_text", "rtf_to_html"] }
+}

@@ -1,0 +1,644 @@
+/// 3D mesh parser, writer, metrics, and lossless converter for Binary/ASCII STL and Wavefront OBJ.
+namespace legacy_fmt.mesh3d;
+
+
+/// Maximum triangle count allowed in a single mesh.
+pub const MAX_TRIANGLES: u64 = 1000000;
+
+/// Maximum vertex count allowed in an OBJ mesh.
+pub const MAX_VERTICES: u64 = 2000000;
+
+/// A 3D point or vector (`f64` precision internally for exact metrics).
+@derive(Copy)
+pub struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+/// A triangle with explicit unit/face normal and three vertices.
+pub struct Triangle {
+    nx: f64,
+    ny: f64,
+    nz: f64,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+}
+
+/// Parsed triangle mesh (STL or OBJ).
+pub struct Mesh {
+    name: str,
+    triangles: Vec<Triangle>,
+}
+
+/// Exact geometric metrics for a triangle mesh.
+pub struct MeshMetrics {
+    triangle_count: u64,
+    unique_vertex_count: u64,
+    min: Vec3,
+    max: Vec3,
+    size: Vec3,
+    surface_area: f64,
+    signed_volume: f64,
+}
+
+priv fn vec_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+priv fn vec_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+priv fn vec_dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+priv fn vec_len(v: Vec3) -> f64 {
+    std.f64.sqrt(v.x * v.x + v.y * v.y + v.z * v.z)
+}
+
+priv fn compute_normal(a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let e1 = vec_sub(b, a)
+    let e2 = vec_sub(c, a)
+    let n = vec_cross(e1, e2)
+    let l = vec_len(n)
+    if l < 0.000000000001 {
+        Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    } else {
+        Vec3 { x: n.x / l, y: n.y / l, z: n.z / l }
+    }
+}
+
+priv fn vertex_key(v: Vec3) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(std.f64.to_bits(if v.x == 0.0 { 0.0 } else { v.x }))
+    out.push_byte(0x3A)
+    out.push_u64(std.f64.to_bits(if v.y == 0.0 { 0.0 } else { v.y }))
+    out.push_byte(0x3A)
+    out.push_u64(std.f64.to_bits(if v.z == 0.0 { 0.0 } else { v.z }))
+    try { out.into_str()? } catch { std.Malformed { .. } => "0:0:0" }
+}
+
+/// Returns true if `data` matches the exact Binary STL byte layout (`84 + tri_count * 50 == data.len()`).
+/// Checking this BEFORE ASCII `"solid"` detection prevents misparsing binary STL files whose header starts with `"solid"`.
+pub fn is_binary_stl(data: [u8]) -> bool {
+    if data.len() < 84 {
+        return false
+    }
+    let count = try { legacy_fmt.common.read_u32_le(data, 80)?.to_u64() } catch { legacy_fmt.common.FormatError { .. } => return false }
+    if count > MAX_TRIANGLES {
+        return false
+    }
+    let expected = 84 + count * 50
+    expected == data.len()
+}
+
+/// Parses a Binary STL byte slice (80-byte header + u32 LE count + 50-byte triangle records).
+pub fn parse_stl_binary(data: [u8]) -> Mesh fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.common.check_input_len(data.len())?
+    if data.len() < 84 {
+        fail legacy_fmt.common.err("binary STL truncated: shorter than 84-byte header", data.len())
+    }
+    let count = legacy_fmt.common.read_u32_le(data, 80)?.to_u64()
+    if count > MAX_TRIANGLES {
+        fail legacy_fmt.common.err("binary STL triangle count exceeds maximum limit", 80)
+    }
+    let expected = 84 + count * 50
+    if expected != data.len() {
+        fail legacy_fmt.common.err("binary STL length mismatch", data.len())
+    }
+    let tris: Vec<Triangle> = Vec.new()
+    let i: u64 = 0
+    while i < count {
+        let off = 84 + i * 50
+        let nx = legacy_fmt.common.read_f32_le(data, off)?.to_f64()
+        let ny = legacy_fmt.common.read_f32_le(data, off + 4)?.to_f64()
+        let nz = legacy_fmt.common.read_f32_le(data, off + 8)?.to_f64()
+        let ax = legacy_fmt.common.read_f32_le(data, off + 12)?.to_f64()
+        let ay = legacy_fmt.common.read_f32_le(data, off + 16)?.to_f64()
+        let az = legacy_fmt.common.read_f32_le(data, off + 20)?.to_f64()
+        let bx = legacy_fmt.common.read_f32_le(data, off + 24)?.to_f64()
+        let by = legacy_fmt.common.read_f32_le(data, off + 28)?.to_f64()
+        let bz = legacy_fmt.common.read_f32_le(data, off + 32)?.to_f64()
+        let cx = legacy_fmt.common.read_f32_le(data, off + 36)?.to_f64()
+        let cy = legacy_fmt.common.read_f32_le(data, off + 40)?.to_f64()
+        let cz = legacy_fmt.common.read_f32_le(data, off + 44)?.to_f64()
+        if !std.f64.is_finite(ax) || !std.f64.is_finite(ay) || !std.f64.is_finite(az) ||
+           !std.f64.is_finite(bx) || !std.f64.is_finite(by) || !std.f64.is_finite(bz) ||
+           !std.f64.is_finite(cx) || !std.f64.is_finite(cy) || !std.f64.is_finite(cz) {
+            fail legacy_fmt.common.err("non-finite vertex coordinate in binary STL", off)
+        }
+        tris.push(Triangle {
+            nx: if std.f64.is_finite(nx) { nx } else { 0.0 },
+            ny: if std.f64.is_finite(ny) { ny } else { 0.0 },
+            nz: if std.f64.is_finite(nz) { nz } else { 0.0 },
+            a: Vec3 { x: ax, y: ay, z: az },
+            b: Vec3 { x: bx, y: by, z: bz },
+            c: Vec3 { x: cx, y: cy, z: cz },
+        })
+        i = i + 1
+    }
+    Mesh { name: "mesh", triangles: tris }
+}
+
+priv fn split_ws_tokens(line: str) -> Vec<str> {
+    let toks: Vec<str> = Vec.new()
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && legacy_fmt.common.is_ascii_ws(std.text.byte(line, i)) {
+            i = i + 1
+        }
+        let start = i
+        while i < n && !legacy_fmt.common.is_ascii_ws(std.text.byte(line, i)) {
+            i = i + 1
+        }
+        if i > start {
+            toks.push(legacy_fmt.common.slice_str(line, start, i))
+        }
+    }
+    toks
+}
+
+/// Parses an ASCII STL string into a `Mesh`.
+pub fn parse_stl_ascii(text: str) -> Mesh fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.common.check_input_len(text.len())?
+    let lines = std.text.lines(text)
+    let tris: Vec<Triangle> = Vec.new()
+    let name = "mesh"
+    let cur_n = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let verts: Vec<Vec3> = Vec.new()
+    let saw_solid = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let toks = split_ws_tokens(lines[i])
+        if toks.len() == 0 {
+            i = i + 1
+            continue
+        }
+        let head = toks[0]
+        if legacy_fmt.common.eq_ascii_ci(head, "solid") {
+            saw_solid = true
+            if toks.len() > 1 {
+                name = toks[1].clone()
+            }
+        } else if legacy_fmt.common.eq_ascii_ci(head, "facet") {
+            verts = Vec.new()
+            if toks.len() >= 5 && legacy_fmt.common.eq_ascii_ci(toks[1], "normal") {
+                cur_n = Vec3 {
+                    x: legacy_fmt.common.parse_f64_trimmed(toks[2])?,
+                    y: legacy_fmt.common.parse_f64_trimmed(toks[3])?,
+                    z: legacy_fmt.common.parse_f64_trimmed(toks[4])?,
+                }
+            } else {
+                cur_n = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+            }
+        } else if legacy_fmt.common.eq_ascii_ci(head, "vertex") {
+            if toks.len() < 4 {
+                fail legacy_fmt.common.err("ASCII STL vertex requires 3 coordinates", i)
+            }
+            verts.push(Vec3 {
+                x: legacy_fmt.common.parse_f64_trimmed(toks[1])?,
+                y: legacy_fmt.common.parse_f64_trimmed(toks[2])?,
+                z: legacy_fmt.common.parse_f64_trimmed(toks[3])?,
+            })
+        } else if legacy_fmt.common.eq_ascii_ci(head, "endfacet") {
+            if verts.len() != 3 {
+                fail legacy_fmt.common.err("ASCII STL facet must contain exactly 3 vertices", i)
+            }
+            if tris.len() >= MAX_TRIANGLES {
+                fail legacy_fmt.common.err("ASCII STL triangle count exceeds maximum limit", i)
+            }
+            tris.push(Triangle {
+                nx: cur_n.x,
+                ny: cur_n.y,
+                nz: cur_n.z,
+                a: verts[0],
+                b: verts[1],
+                c: verts[2],
+            })
+            verts = Vec.new()
+        }
+        i = i + 1
+    }
+    if !saw_solid && tris.len() == 0 {
+        fail legacy_fmt.common.err("not a valid ASCII STL file", 0)
+    }
+    Mesh { name: name, triangles: tris }
+}
+
+/// Parses either a Binary STL or ASCII STL from raw bytes.
+/// Always checks exact Binary STL length first so headers starting with `"solid"` cannot misparse.
+pub fn parse_stl(data: [u8]) -> Mesh fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.common.check_input_len(data.len())?
+    if is_binary_stl(data) {
+        return parse_stl_binary(data)?
+    }
+    let text = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { at } => fail legacy_fmt.common.err("STL is neither valid binary nor valid UTF-8 ASCII", at),
+    }
+    parse_stl_ascii(text)?
+}
+
+/// Writes a `Mesh` as Binary STL bytes (80-byte header + u32 LE count + 50-byte triangles).
+pub fn write_stl_binary(mesh: Mesh) -> Vec<u8> fails { legacy_fmt.common.FormatError } {
+    if mesh.triangles.len() > MAX_TRIANGLES {
+        fail legacy_fmt.common.err("mesh triangle count exceeds binary STL limit", mesh.triangles.len())
+    }
+    let out = std.bytes.Bytes.new()
+    let hdr_bytes = if mesh.name.len() > 80 { 80 } else { mesh.name.len() }
+    let h: u64 = 0
+    while h < hdr_bytes {
+        out.push_byte(std.text.byte(mesh.name, h))
+        h = h + 1
+    }
+    while h < 80 {
+        out.push_byte(0)
+        h = h + 1
+    }
+    out.push_u32_le(mesh.triangles.len().to_u32())
+    let i: u64 = 0
+    while i < mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        let n = compute_normal(t.a, t.b, t.c)
+        let nx = if std.f64.abs(t.nx) + std.f64.abs(t.ny) + std.f64.abs(t.nz) > 0.0000001 { t.nx } else { n.x }
+        let ny = if std.f64.abs(t.nx) + std.f64.abs(t.ny) + std.f64.abs(t.nz) > 0.0000001 { t.ny } else { n.y }
+        let nz = if std.f64.abs(t.nx) + std.f64.abs(t.ny) + std.f64.abs(t.nz) > 0.0000001 { t.nz } else { n.z }
+        legacy_fmt.common.push_f32_le(mut out, nx.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, ny.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, nz.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.a.x.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.a.y.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.a.z.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.b.x.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.b.y.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.b.z.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.c.x.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.c.y.to_f32())
+        legacy_fmt.common.push_f32_le(mut out, t.c.z.to_f32())
+        out.push_u16_le(0)
+        i = i + 1
+    }
+    legacy_fmt.common.check_output_len(out.len())?
+    out.into_vec()
+}
+
+/// Writes a `Mesh` as ASCII STL text.
+pub fn write_stl_ascii(mesh: Mesh) -> str fails { legacy_fmt.common.FormatError } {
+    let out = std.bytes.Bytes.new()
+    let name = if mesh.name.len() > 0 { mesh.name } else { "mesh" }
+    out.push_str("solid ")
+    out.push_str(name)
+    out.push_byte(0x0A)
+    let i: u64 = 0
+    while i < mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        let n = compute_normal(t.a, t.b, t.c)
+        let nx = if std.f64.abs(t.nx) + std.f64.abs(t.ny) + std.f64.abs(t.nz) > 0.0000001 { t.nx } else { n.x }
+        let ny = if std.f64.abs(t.nx) + std.f64.abs(t.ny) + std.f64.abs(t.nz) > 0.0000001 { t.ny } else { n.y }
+        let nz = if std.f64.abs(t.nx) + std.f64.abs(t.ny) + std.f64.abs(t.nz) > 0.0000001 { t.nz } else { n.z }
+        out.push_str("  facet normal ")
+        legacy_fmt.common.push_f64_prec(mut out, nx, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, ny, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, nz, 9)
+        out.push_str("\n    outer loop\n      vertex ")
+        legacy_fmt.common.push_f64_prec(mut out, t.a.x, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, t.a.y, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, t.a.z, 9)
+        out.push_str("\n      vertex ")
+        legacy_fmt.common.push_f64_prec(mut out, t.b.x, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, t.b.y, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, t.b.z, 9)
+        out.push_str("\n      vertex ")
+        legacy_fmt.common.push_f64_prec(mut out, t.c.x, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, t.c.y, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, t.c.z, 9)
+        out.push_str("\n    endloop\n  endfacet\n")
+        i = i + 1
+    }
+    out.push_str("endsolid ")
+    out.push_str(name)
+    out.push_byte(0x0A)
+    legacy_fmt.common.check_output_len(out.len())?
+    legacy_fmt.common.bytes_to_str(move out)?
+}
+
+priv fn parse_obj_face_index(tok: str, vert_count: u64, line_no: u64) -> u64 fails { legacy_fmt.common.FormatError } {
+    let slash: u64 = 0
+    while slash < tok.len() && std.text.byte(tok, slash) != 0x2F {
+        slash = slash + 1
+    }
+    let idx_str = legacy_fmt.common.slice_str(tok, 0, slash)
+    let raw = legacy_fmt.common.parse_i64_trimmed(idx_str)?
+    if raw == 0 {
+        fail legacy_fmt.common.err("OBJ face vertex index cannot be 0", line_no)
+    }
+    if raw > 0 {
+        let idx = (raw - 1).to_u64()
+        if idx >= vert_count {
+            fail legacy_fmt.common.err("OBJ face vertex index out of range", line_no)
+        }
+        idx
+    } else {
+        let back = (-raw).to_u64()
+        if back > vert_count {
+            fail legacy_fmt.common.err("OBJ negative face vertex index out of range", line_no)
+        }
+        vert_count - back
+    }
+}
+
+/// Parses a Wavefront `.obj` string (`v`, `f` with `v`, `v/vt`, `v//vn`, `v/vt/vn`, negative indices, and fan triangulation).
+pub fn parse_obj(text: str) -> Mesh fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.common.check_input_len(text.len())?
+    let lines = std.text.lines(text)
+    let verts: Vec<Vec3> = Vec.new()
+    let tris: Vec<Triangle> = Vec.new()
+    let name = "mesh"
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = legacy_fmt.common.trim_ascii(lines[i])
+        if line.len() == 0 || std.text.byte(line, 0) == 0x23 {
+            i = i + 1
+            continue
+        }
+        let toks = split_ws_tokens(line)
+        if toks.len() == 0 {
+            i = i + 1
+            continue
+        }
+        let head = toks[0]
+        if head == "o" || head == "g" {
+            if toks.len() > 1 && name == "mesh" {
+                name = toks[1].clone()
+            }
+        } else if head == "v" {
+            if toks.len() < 4 {
+                fail legacy_fmt.common.err("OBJ vertex line requires 3 coordinates", i)
+            }
+            if verts.len() >= MAX_VERTICES {
+                fail legacy_fmt.common.err("OBJ vertex count exceeds maximum limit", i)
+            }
+            verts.push(Vec3 {
+                x: legacy_fmt.common.parse_f64_trimmed(toks[1])?,
+                y: legacy_fmt.common.parse_f64_trimmed(toks[2])?,
+                z: legacy_fmt.common.parse_f64_trimmed(toks[3])?,
+            })
+        } else if head == "f" {
+            if toks.len() < 4 {
+                fail legacy_fmt.common.err("OBJ face requires at least 3 vertices", i)
+            }
+            let face_idx: Vec<u64> = Vec.new()
+            let k: u64 = 1
+            while k < toks.len() {
+                face_idx.push(parse_obj_face_index(toks[k], verts.len(), i)?)
+                k = k + 1
+            }
+            // Fan triangulation for triangles, quads, and arbitrary n-gons
+            let a = verts[face_idx[0]]
+            let t: u64 = 1
+            while t + 1 < face_idx.len() {
+                if tris.len() >= MAX_TRIANGLES {
+                    fail legacy_fmt.common.err("OBJ triangle count exceeds maximum limit", i)
+                }
+                let b = verts[face_idx[t]]
+                let c = verts[face_idx[t + 1]]
+                let n = compute_normal(a, b, c)
+                tris.push(Triangle { nx: n.x, ny: n.y, nz: n.z, a: a, b: b, c: c })
+                t = t + 1
+            }
+        }
+        i = i + 1
+    }
+    Mesh { name: name, triangles: tris }
+}
+
+/// Writes a `Mesh` as Wavefront `.obj` with exact vertex deduplication via `std.SecureMap`.
+pub fn write_obj_with_key(mesh: Mesh, key: std.crypto.SipKey) -> str fails { legacy_fmt.common.FormatError } {
+    let vert_map: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let unique_verts: Vec<Vec3> = Vec.new()
+    let faces_a: Vec<u64> = Vec.new()
+    let faces_b: Vec<u64> = Vec.new()
+    let faces_c: Vec<u64> = Vec.new()
+
+    let i: u64 = 0
+    while i < mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        let ka = vertex_key(t.a)
+        let ia = match vert_map.get_cloned_str(ka) {
+            Option.Some(idx) => idx,
+            Option.None => {
+                let idx = unique_verts.len() + 1
+                unique_verts.push(t.a)
+                vert_map.insert(move ka, idx)
+                idx
+            },
+        }
+        let kb = vertex_key(t.b)
+        let ib = match vert_map.get_cloned_str(kb) {
+            Option.Some(idx) => idx,
+            Option.None => {
+                let idx = unique_verts.len() + 1
+                unique_verts.push(t.b)
+                vert_map.insert(move kb, idx)
+                idx
+            },
+        }
+        let kc = vertex_key(t.c)
+        let ic = match vert_map.get_cloned_str(kc) {
+            Option.Some(idx) => idx,
+            Option.None => {
+                let idx = unique_verts.len() + 1
+                unique_verts.push(t.c)
+                vert_map.insert(move kc, idx)
+                idx
+            },
+        }
+        faces_a.push(ia)
+        faces_b.push(ib)
+        faces_c.push(ic)
+        i = i + 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    if mesh.name.len() > 0 {
+        out.push_str("o ")
+        out.push_str(mesh.name)
+        out.push_byte(0x0A)
+    }
+    let v: u64 = 0
+    while v < unique_verts.len() {
+        let p = unique_verts[v]
+        out.push_str("v ")
+        legacy_fmt.common.push_f64_prec(mut out, p.x, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, p.y, 9)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64_prec(mut out, p.z, 9)
+        out.push_byte(0x0A)
+        v = v + 1
+    }
+    let f: u64 = 0
+    while f < faces_a.len() {
+        out.push_str("f ")
+        out.push_u64(faces_a[f])
+        out.push_byte(0x20)
+        out.push_u64(faces_b[f])
+        out.push_byte(0x20)
+        out.push_u64(faces_c[f])
+        out.push_byte(0x0A)
+        f = f + 1
+    }
+    legacy_fmt.common.check_output_len(out.len())?
+    legacy_fmt.common.bytes_to_str(move out)?
+}
+
+/// Writes a `Mesh` as Wavefront `.obj` using a deterministic input-derived SipHash key.
+pub fn write_obj(mesh: Mesh) -> str fails { legacy_fmt.common.FormatError } {
+    let key = legacy_fmt.common.derive_sip_key_str("legacy_fmt.mesh3d.obj", mesh.name)
+    write_obj_with_key(mesh, key)?
+}
+
+/// Computes exact triangle count, unique vertex count, bounding box, surface area, and signed volume.
+pub fn compute_metrics_with_key(mesh: Mesh, key: std.crypto.SipKey) -> MeshMetrics {
+    let seen: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let area = 0.0
+    let vol6 = 0.0
+    let has_pt = false
+    let min_v = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    let max_v = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+    let i: u64 = 0
+    while i < mesh.triangles.len() {
+        let t = mesh.triangles[i]
+        let _ = seen.ensure_str(vertex_key(t.a), 1)
+        let _ = seen.ensure_str(vertex_key(t.b), 1)
+        let _ = seen.ensure_str(vertex_key(t.c), 1)
+        if !has_pt {
+            has_pt = true
+            min_v = t.a
+            max_v = t.a
+        }
+        // Update bbox with a, b, c
+        let pts: [Vec3; 3] = [t.a, t.b, t.c]
+        let p: u64 = 0
+        while p < 3 {
+            let v = pts[p]
+            if v.x < min_v.x { min_v.x = v.x }
+            if v.y < min_v.y { min_v.y = v.y }
+            if v.z < min_v.z { min_v.z = v.z }
+            if v.x > max_v.x { max_v.x = v.x }
+            if v.y > max_v.y { max_v.y = v.y }
+            if v.z > max_v.z { max_v.z = v.z }
+            p = p + 1
+        }
+        let e1 = vec_sub(t.b, t.a)
+        let e2 = vec_sub(t.c, t.a)
+        area = area + 0.5 * vec_len(vec_cross(e1, e2))
+        vol6 = vol6 + vec_dot(t.a, vec_cross(t.b, t.c))
+        i = i + 1
+    }
+    let size = Vec3 { x: max_v.x - min_v.x, y: max_v.y - min_v.y, z: max_v.z - min_v.z }
+    MeshMetrics {
+        triangle_count: mesh.triangles.len(),
+        unique_vertex_count: seen.len(),
+        min: min_v,
+        max: max_v,
+        size: size,
+        surface_area: area,
+        signed_volume: vol6 / 6.0,
+    }
+}
+
+/// Computes exact mesh metrics using a deterministic input-derived SipHash key.
+pub fn compute_metrics(mesh: Mesh) -> MeshMetrics {
+    let key = legacy_fmt.common.derive_sip_key_str("legacy_fmt.mesh3d.metrics", mesh.name)
+    compute_metrics_with_key(mesh, key)
+}
+
+/// Serializes `MeshMetrics` as valid JSON.
+pub fn metrics_json(m: MeshMetrics) -> str fails { legacy_fmt.common.FormatError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"triangle_count\":")
+    out.push_u64(m.triangle_count)
+    out.push_str(",\"unique_vertex_count\":")
+    out.push_u64(m.unique_vertex_count)
+    out.push_str(",\"min\":[")
+    legacy_fmt.common.push_f64(mut out, m.min.x)
+    out.push_byte(0x2C)
+    legacy_fmt.common.push_f64(mut out, m.min.y)
+    out.push_byte(0x2C)
+    legacy_fmt.common.push_f64(mut out, m.min.z)
+    out.push_str("],\"max\":[")
+    legacy_fmt.common.push_f64(mut out, m.max.x)
+    out.push_byte(0x2C)
+    legacy_fmt.common.push_f64(mut out, m.max.y)
+    out.push_byte(0x2C)
+    legacy_fmt.common.push_f64(mut out, m.max.z)
+    out.push_str("],\"size\":[")
+    legacy_fmt.common.push_f64(mut out, m.size.x)
+    out.push_byte(0x2C)
+    legacy_fmt.common.push_f64(mut out, m.size.y)
+    out.push_byte(0x2C)
+    legacy_fmt.common.push_f64(mut out, m.size.z)
+    out.push_str("],\"surface_area\":")
+    legacy_fmt.common.push_f64(mut out, m.surface_area)
+    out.push_str(",\"signed_volume\":")
+    legacy_fmt.common.push_f64(mut out, m.signed_volume)
+    out.push_str("}")
+    legacy_fmt.common.bytes_to_str(move out)?
+}
+
+/// Auto-detects STL (binary or ASCII) or OBJ input bytes and parses into a `Mesh`.
+pub fn parse_auto(data: [u8]) -> Mesh fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.common.check_input_len(data.len())?
+    if is_binary_stl(data) {
+        return parse_stl_binary(data)?
+    }
+    let text = try {
+        std.text.from_utf8_slice(data)?
+    } catch {
+        std.Malformed { at } => fail legacy_fmt.common.err("mesh input is neither binary STL nor valid UTF-8", at),
+    }
+    let trimmed = legacy_fmt.common.trim_ascii(text)
+    if trimmed.len() >= 5 && legacy_fmt.common.eq_ascii_ci(legacy_fmt.common.slice_str(trimmed, 0, 5), "solid") {
+        // Could be ASCII STL; fall back to OBJ only if ASCII STL fails?
+        return parse_stl_ascii(text)?
+    }
+    parse_obj(text)?
+}
+
+/// Converts STL (binary or ASCII) to Wavefront `.obj` preserving exact geometry with vertex dedup.
+pub fn stl_to_obj(data: [u8]) -> str fails { legacy_fmt.common.FormatError } {
+    let mesh = parse_stl(data)?
+    let key = legacy_fmt.common.derive_sip_key("legacy_fmt.mesh3d.stl_to_obj", data.len(), data)
+    write_obj_with_key(mesh, key)?
+}
+
+/// Converts Wavefront `.obj` text to Binary STL bytes.
+pub fn obj_to_stl_binary(text: str) -> Vec<u8> fails { legacy_fmt.common.FormatError } {
+    let mesh = parse_obj(text)?
+    write_stl_binary(mesh)?
+}
+
+/// Converts Wavefront `.obj` text to ASCII STL text.
+pub fn obj_to_stl_ascii(text: str) -> str fails { legacy_fmt.common.FormatError } {
+    let mesh = parse_obj(text)?
+    write_stl_ascii(mesh)?
+}

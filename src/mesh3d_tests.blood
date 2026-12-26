@@ -1,0 +1,123 @@
+/// Unit tests for Binary/ASCII STL, Wavefront OBJ, mesh metrics, and lossless round-trips.
+namespace legacy_fmt.mesh3d_tests;
+
+priv fn unit_cube_obj() -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# Unit cube [0,1]^3 with outward normals\n")
+    b.push_str("o cube\n")
+    b.push_str("v 0 0 0\n")
+    b.push_str("v 1 0 0\n")
+    b.push_str("v 1 1 0\n")
+    b.push_str("v 0 1 0\n")
+    b.push_str("v 0 0 1\n")
+    b.push_str("v 1 0 1\n")
+    b.push_str("v 1 1 1\n")
+    b.push_str("v 0 1 1\n")
+    // 6 quad faces (fan-triangulated into 12 triangles), mixing v, v/vt, v//vn, v/vt/vn
+    b.push_str("f 1 4 3 2\n")
+    b.push_str("f 5/1 6/2 7/3 8/4\n")
+    b.push_str("f 1//1 2//1 6//1 5//1\n")
+    b.push_str("f 3/1/2 4/2/2 8/3/2 7/4/2\n")
+    b.push_str("f 1 5 8 4\n")
+    b.push_str("f 2 3 7 6\n")
+    b.into_str()?
+}
+
+priv fn push_bin_tri(mut out: std.bytes.Bytes, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, cx: f32, cy: f32, cz: f32) {
+    legacy_fmt.common.push_f32_le(mut out, 0.0)
+    legacy_fmt.common.push_f32_le(mut out, 0.0)
+    legacy_fmt.common.push_f32_le(mut out, 0.0)
+    legacy_fmt.common.push_f32_le(mut out, ax)
+    legacy_fmt.common.push_f32_le(mut out, ay)
+    legacy_fmt.common.push_f32_le(mut out, az)
+    legacy_fmt.common.push_f32_le(mut out, bx)
+    legacy_fmt.common.push_f32_le(mut out, by)
+    legacy_fmt.common.push_f32_le(mut out, bz)
+    legacy_fmt.common.push_f32_le(mut out, cx)
+    legacy_fmt.common.push_f32_le(mut out, cy)
+    legacy_fmt.common.push_f32_le(mut out, cz)
+    out.push_u16_le(0)
+}
+
+test "mesh3d unit cube obj metrics volume area vertices triangles" {
+    let mesh = legacy_fmt.mesh3d.parse_obj(unit_cube_obj()?)?
+    let m = legacy_fmt.mesh3d.compute_metrics(mesh)
+    assert m.triangle_count == 12
+    assert m.unique_vertex_count == 8
+    assert std.f64.abs(m.surface_area - 6.0) < 0.000001
+    assert std.f64.abs(m.signed_volume - 1.0) < 0.000001
+    assert std.f64.abs(m.size.x - 1.0) < 0.000001
+    assert std.f64.abs(m.size.y - 1.0) < 0.000001
+    assert std.f64.abs(m.size.z - 1.0) < 0.000001
+    let json = legacy_fmt.mesh3d.metrics_json(m)?
+    assert std.text.contains(json, "\"triangle_count\":12")
+    assert std.text.contains(json, "\"unique_vertex_count\":8")
+    assert std.text.contains(json, "\"surface_area\":6")
+    assert std.text.contains(json, "\"signed_volume\":1")
+}
+
+test "mesh3d obj negative indices and pentagon fan triangulation" {
+    let obj = "v 0 0 0\nv 2 0 0\nv 3 1 0\nv 1.5 2.5 0\nv -1 1 0\nf -5 -4 -3 -2 -1\n"
+    let mesh = legacy_fmt.mesh3d.parse_obj(obj)?
+    assert mesh.triangles.len() == 3
+}
+
+test "mesh3d binary stl header starting with solid is parsed as binary" {
+    let out = std.bytes.Bytes.new()
+    let hdr = "solid tricky binary header that must not confuse ascii detection"
+    out.push_str(hdr)
+    while out.len() < 80 {
+        out.push_byte(0x20)
+    }
+    out.push_u32_le(1)
+    push_bin_tri(mut out, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0, 0.0)
+    let bytes = out.into_vec()
+    assert legacy_fmt.mesh3d.is_binary_stl(bytes.view_of())
+    let mesh = legacy_fmt.mesh3d.parse_stl(bytes.view_of())?
+    let m = legacy_fmt.mesh3d.compute_metrics(mesh)
+    assert m.triangle_count == 1
+    assert m.unique_vertex_count == 3
+    assert std.f64.abs(m.surface_area - 3.0) < 0.00001
+}
+
+test "mesh3d lossless obj to binary stl to obj round trip" {
+    let bin = legacy_fmt.mesh3d.obj_to_stl_binary(unit_cube_obj()?)?
+    assert bin.len() == 84 + 12 * 50
+    let obj_back = legacy_fmt.mesh3d.stl_to_obj(bin.view_of())?
+    let mesh_back = legacy_fmt.mesh3d.parse_obj(obj_back)?
+    let m = legacy_fmt.mesh3d.compute_metrics(mesh_back)
+    assert m.triangle_count == 12
+    assert m.unique_vertex_count == 8
+    assert std.f64.abs(m.surface_area - 6.0) < 0.0001
+    assert std.f64.abs(m.signed_volume - 1.0) < 0.0001
+}
+
+test "mesh3d ascii stl round trip" {
+    let ascii = legacy_fmt.mesh3d.obj_to_stl_ascii(unit_cube_obj()?)?
+    assert std.text.starts_with(ascii, "solid cube")
+    assert std.text.contains(ascii, "endsolid cube")
+    let mesh = legacy_fmt.mesh3d.parse_stl_ascii(ascii)?
+    let m = legacy_fmt.mesh3d.compute_metrics(mesh)
+    assert m.triangle_count == 12
+    assert m.unique_vertex_count == 8
+    assert std.f64.abs(m.surface_area - 6.0) < 0.0001
+    assert std.f64.abs(m.signed_volume - 1.0) < 0.0001
+}
+
+test "mesh3d truncated binary stl fails" {
+    let bad = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 80 {
+        bad.push_byte(0)
+        i = i + 1
+    }
+    bad.push_u32_le(5)
+    push_bin_tri(mut bad, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    let failed = false
+    try {
+        let _ = legacy_fmt.mesh3d.parse_stl_binary(bad.view_of())?
+    } catch {
+        legacy_fmt.common.FormatError { .. } => failed = true,
+    }
+    assert failed
+}

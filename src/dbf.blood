@@ -1,0 +1,404 @@
+/// dBASE III/IV/V (`.dbf`) binary parser with UTF-8/Windows-1252 decoding, CSV (UTF-8 BOM), and typed JSON export.
+namespace legacy_fmt.dbf;
+
+
+/// Maximum number of fields allowed in a DBF header.
+pub const MAX_FIELDS: u64 = 1024;
+
+/// Maximum number of records allowed in a DBF file.
+pub const MAX_RECORDS: u64 = 2000000;
+
+/// A single DBF field descriptor (32 bytes on disk).
+pub struct FieldDesc {
+    name: str,
+    field_type: u8,
+    length: u8,
+    decimal_count: u8,
+}
+
+/// A parsed DBF cell value.
+pub enum CellValue {
+    Text(str),
+    Number(f64),
+    Integer(i64),
+    Date(str),
+    Bool(bool),
+    Null,
+}
+
+/// A parsed DBF record with deleted flag and normalized cell values.
+pub struct Record {
+    deleted: bool,
+    cells: Vec<CellValue>,
+}
+
+/// A parsed dBASE III/IV/V table.
+pub struct DbfTable {
+    version: u8,
+    last_update_year: u16,
+    last_update_month: u8,
+    last_update_day: u8,
+    language_driver: u8,
+    fields: Vec<FieldDesc>,
+    records: Vec<Record>,
+}
+
+priv fn decode_field_bytes(raw: [u8]) -> str {
+    // Trim trailing NULs and ASCII spaces
+    let end = raw.len()
+    while end > 0 && (raw[end - 1] == 0 || raw[end - 1] == 0x20) {
+        end = end - 1
+    }
+    let start: u64 = 0
+    while start < end && raw[start] == 0x20 {
+        start = start + 1
+    }
+    if end <= start {
+        return ""
+    }
+    let trimmed_bytes = std.bytes.Bytes.new()
+    let i = start
+    while i < end {
+        trimmed_bytes.push_byte(raw[i])
+        i = i + 1
+    }
+    if std.bytes.is_valid_utf8(trimmed_bytes.view_of()) {
+        try { trimmed_bytes.to_str()? } catch { std.Malformed { .. } => legacy_fmt.common.cp1252_to_utf8(trimmed_bytes.view_of()) }
+    } else {
+        legacy_fmt.common.cp1252_to_utf8(trimmed_bytes.view_of())
+    }
+}
+
+priv fn decode_cell(field: FieldDesc, raw: [u8]) -> CellValue {
+    let text = decode_field_bytes(raw)
+    if text.len() == 0 {
+        return CellValue.Null
+    }
+    match field.field_type {
+        0x44 => {
+            // 'D' — YYYYMMDD -> YYYY-MM-DD
+            if text.len() == 8 {
+                let all_digits = true
+                let i: u64 = 0
+                while i < 8 {
+                    let b = std.text.byte(text, i)
+                    if b < 0x30 || b > 0x39 {
+                        all_digits = false
+                        break
+                    }
+                    i = i + 1
+                }
+                if all_digits {
+                    let out = std.bytes.Bytes.new()
+                    out.push_str_range(text, 0, 4)
+                    out.push_byte(0x2D)
+                    out.push_str_range(text, 4, 2)
+                    out.push_byte(0x2D)
+                    out.push_str_range(text, 6, 2)
+                    let iso = try { out.into_str()? } catch { std.Malformed { .. } => text }
+                    return CellValue.Date(iso)
+                }
+            }
+            CellValue.Date(text)
+        },
+        0x4C => {
+            // 'L' — T/t/Y/y -> true, F/f/N/n -> false
+            let ch = std.text.byte(text, 0)
+            if ch == 0x54 || ch == 0x74 || ch == 0x59 || ch == 0x79 {
+                CellValue.Bool(true)
+            } else if ch == 0x46 || ch == 0x66 || ch == 0x4E || ch == 0x6E {
+                CellValue.Bool(false)
+            } else {
+                CellValue.Null
+            }
+        },
+        0x4E | 0x46 => {
+            // 'N' / 'F' — typed integer when decimal_count == 0 and integer parses cleanly
+            if field.decimal_count == 0 && !std.text.contains(text, ".") && !std.text.contains(text, "e") && !std.text.contains(text, "E") {
+                try {
+                    CellValue.Integer(legacy_fmt.common.parse_i64_trimmed(text)?)
+                } catch {
+                    legacy_fmt.common.FormatError { .. } => {
+                        try {
+                            CellValue.Number(legacy_fmt.common.parse_f64_trimmed(text)?)
+                        } catch {
+                            legacy_fmt.common.FormatError { .. } => CellValue.Text(text),
+                        }
+                    },
+                }
+            } else {
+                try {
+                    CellValue.Number(legacy_fmt.common.parse_f64_trimmed(text)?)
+                } catch {
+                    legacy_fmt.common.FormatError { .. } => CellValue.Text(text),
+                }
+            }
+        },
+        _ => {
+            // 'C', 'M', and any other field types
+            CellValue.Text(text)
+        },
+    }
+}
+
+/// Parses a binary dBASE III/IV/V (`.dbf`) file into a `DbfTable`.
+pub fn parse_dbf(data: [u8]) -> DbfTable fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.common.check_input_len(data.len())?
+    if data.len() < 33 {
+        fail legacy_fmt.common.err("DBF file too short: shorter than 32-byte header plus terminator", data.len())
+    }
+    let version = data[0]
+    let yy = data[1].to_u16() + 1900
+    let mm = data[2]
+    let dd = data[3]
+    let rec_count = legacy_fmt.common.read_u32_le(data, 4)?.to_u64()
+    let header_len = legacy_fmt.common.read_u16_le(data, 8)?.to_u64()
+    let record_len = legacy_fmt.common.read_u16_le(data, 10)?.to_u64()
+    let lang_driver = data[29]
+
+    if header_len < 33 || header_len > data.len() {
+        fail legacy_fmt.common.err("invalid DBF header length", 8)
+    }
+    if rec_count > MAX_RECORDS {
+        fail legacy_fmt.common.err("DBF record count exceeds maximum limit", 4)
+    }
+    if record_len == 0 && rec_count > 0 {
+        fail legacy_fmt.common.err("DBF record length cannot be zero with non-zero records", 10)
+    }
+
+    // Parse 32-byte field descriptors until 0x0D terminator
+    let fields: Vec<FieldDesc> = Vec.new()
+    let pos: u64 = 32
+    let found_term = false
+    let sum_field_len: u64 = 1
+    while pos < header_len {
+        if data[pos] == 0x0D {
+            found_term = true
+            break
+        }
+        if header_len - pos < 32 {
+            fail legacy_fmt.common.err("truncated DBF field descriptor", pos)
+        }
+        if fields.len() >= MAX_FIELDS {
+            fail legacy_fmt.common.err("DBF field count exceeds maximum limit", pos)
+        }
+        // Field name is bytes 0..11, NUL-terminated
+        let name_end = pos
+        while name_end < pos + 11 && data[name_end] != 0 {
+            name_end = name_end + 1
+        }
+        let name_buf = std.bytes.Bytes.new()
+        let ni = pos
+        while ni < name_end {
+            name_buf.push_byte(data[ni])
+            ni = ni + 1
+        }
+        let name = legacy_fmt.common.cp1252_to_utf8(name_buf.view_of())
+        let ftype = data[pos + 11]
+        let flen = data[pos + 16]
+        let fdec = data[pos + 17]
+        fields.push(FieldDesc { name: name, field_type: ftype, length: flen, decimal_count: fdec })
+        sum_field_len = sum_field_len + flen.to_u64()
+        pos = pos + 32
+    }
+    if !found_term {
+        fail legacy_fmt.common.err("missing 0x0D terminator in DBF header", header_len)
+    }
+    if rec_count > 0 && record_len < sum_field_len {
+        fail legacy_fmt.common.err("DBF record length smaller than sum of field lengths", 10)
+    }
+    if rec_count > 0 {
+        let max_records_fit = (data.len() - header_len) / record_len
+        if rec_count > max_records_fit {
+            fail legacy_fmt.common.err("DBF file truncated: fewer record bytes than declared record count", header_len)
+        }
+    }
+
+    let records: Vec<Record> = Vec.new()
+    let r: u64 = 0
+    while r < rec_count {
+        let rec_off = header_len + r * record_len
+        let flag = data[rec_off]
+        let deleted = flag == 0x2A
+        let cells: Vec<CellValue> = Vec.new()
+        let foff = rec_off + 1
+        let f: u64 = 0
+        while f < fields.len() {
+            let fld = fields[f]
+            let flen = fld.length.to_u64()
+            let cell_buf = std.bytes.Bytes.new()
+            let bi: u64 = 0
+            while bi < flen {
+                cell_buf.push_byte(data[foff + bi])
+                bi = bi + 1
+            }
+            cells.push(decode_cell(fld, cell_buf.view_of()))
+            foff = foff + flen
+            f = f + 1
+        }
+        records.push(Record { deleted: deleted, cells: cells })
+        r = r + 1
+    }
+
+    DbfTable {
+        version: version,
+        last_update_year: yy,
+        last_update_month: mm,
+        last_update_day: dd,
+        language_driver: lang_driver,
+        fields: fields,
+        records: records,
+    }
+}
+
+priv fn push_csv_field(mut out: std.bytes.Bytes, s: str) {
+    let needs_quote = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b == 0x2C || b == 0x22 || b == 0x0A || b == 0x0D {
+            needs_quote = true
+            break
+        }
+        i = i + 1
+    }
+    if !needs_quote {
+        out.push_str(s)
+        return
+    }
+    out.push_byte(0x22)
+    let j: u64 = 0
+    while j < s.len() {
+        let b = std.text.byte(s, j)
+        if b == 0x22 {
+            out.push_str("\"\"")
+        } else {
+            out.push_byte(b)
+        }
+        j = j + 1
+    }
+    out.push_byte(0x22)
+}
+
+/// Exports a `DbfTable` as RFC 4180 CSV prefixed with a UTF-8 BOM (`\xEF\xBB\xBF`).
+pub fn to_csv(table: DbfTable, include_deleted: bool) -> str fails { legacy_fmt.common.FormatError } {
+    let out = std.bytes.Bytes.new()
+    // UTF-8 BOM
+    out.push_byte(0xEF)
+    out.push_byte(0xBB)
+    out.push_byte(0xBF)
+
+    // Header row
+    let f: u64 = 0
+    while f < table.fields.len() {
+        if f > 0 {
+            out.push_byte(0x2C)
+        }
+        push_csv_field(mut out, table.fields[f].name)
+        f = f + 1
+    }
+    if include_deleted {
+        if table.fields.len() > 0 {
+            out.push_byte(0x2C)
+        }
+        out.push_str("_deleted")
+    }
+    out.push_str("\r\n")
+
+    // Data rows
+    let r: u64 = 0
+    while r < table.records.len() {
+        let rec = table.records[r]
+        if rec.deleted && !include_deleted {
+            r = r + 1
+            continue
+        }
+        let c: u64 = 0
+        while c < rec.cells.len() {
+            if c > 0 {
+                out.push_byte(0x2C)
+            }
+            match rec.cells[c] {
+                CellValue.Text(s) => push_csv_field(mut out, s),
+                CellValue.Date(s) => push_csv_field(mut out, s),
+                CellValue.Integer(n) => out.push_i64(n),
+                CellValue.Number(x) => legacy_fmt.common.push_f64(mut out, x),
+                CellValue.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                CellValue.Null => {},
+            }
+            c = c + 1
+        }
+        if include_deleted {
+            if rec.cells.len() > 0 {
+                out.push_byte(0x2C)
+            }
+            out.push_str(if rec.deleted { "true" } else { "false" })
+        }
+        out.push_str("\r\n")
+        r = r + 1
+    }
+
+    legacy_fmt.common.check_output_len(out.len())?
+    legacy_fmt.common.bytes_to_str(move out)?
+}
+
+/// Exports a `DbfTable` as a JSON array of typed objects (numbers, booleans, null, escaped strings).
+pub fn to_json(table: DbfTable, include_deleted: bool) -> str fails { legacy_fmt.common.FormatError } {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x5B)
+    let first_row = true
+    let r: u64 = 0
+    while r < table.records.len() {
+        let rec = table.records[r]
+        if rec.deleted && !include_deleted {
+            r = r + 1
+            continue
+        }
+        if !first_row {
+            out.push_byte(0x2C)
+        }
+        first_row = false
+        out.push_byte(0x7B)
+        let c: u64 = 0
+        while c < table.fields.len() && c < rec.cells.len() {
+            if c > 0 {
+                out.push_byte(0x2C)
+            }
+            legacy_fmt.common.push_json_string(mut out, table.fields[c].name)
+            out.push_byte(0x3A)
+            match rec.cells[c] {
+                CellValue.Text(s) => legacy_fmt.common.push_json_string(mut out, s),
+                CellValue.Date(s) => legacy_fmt.common.push_json_string(mut out, s),
+                CellValue.Integer(n) => out.push_i64(n),
+                CellValue.Number(x) => legacy_fmt.common.push_f64(mut out, x),
+                CellValue.Bool(b) => out.push_str(if b { "true" } else { "false" }),
+                CellValue.Null => out.push_str("null"),
+            }
+            c = c + 1
+        }
+        if include_deleted {
+            if table.fields.len() > 0 {
+                out.push_byte(0x2C)
+            }
+            out.push_str("\"_deleted\":")
+            out.push_str(if rec.deleted { "true" } else { "false" })
+        }
+        out.push_byte(0x7D)
+        r = r + 1
+    }
+    out.push_byte(0x5D)
+    legacy_fmt.common.check_output_len(out.len())?
+    legacy_fmt.common.bytes_to_str(move out)?
+}
+
+/// Convenience function: parses binary DBF and exports UTF-8 BOM CSV.
+pub fn dbf_to_csv(data: [u8], include_deleted: bool) -> str fails { legacy_fmt.common.FormatError } {
+    let tbl = parse_dbf(data)?
+    to_csv(tbl, include_deleted)?
+}
+
+/// Convenience function: parses binary DBF and exports typed JSON.
+pub fn dbf_to_json(data: [u8], include_deleted: bool) -> str fails { legacy_fmt.common.FormatError } {
+    let tbl = parse_dbf(data)?
+    to_json(tbl, include_deleted)?
+}

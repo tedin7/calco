@@ -1,0 +1,1014 @@
+/// ASCII DXF parser, bounding box, layer statistics, SVG renderer, and round-trip writer.
+namespace legacy_fmt.dxf;
+
+
+/// Maximum number of DXF entities allowed in a single document.
+pub const MAX_DXF_ENTITIES: u64 = 500000;
+
+/// Maximum number of vertices allowed in a single polyline entity.
+pub const MAX_POLYLINE_VERTS: u64 = 1000000;
+
+/// A 2D polyline vertex with optional DXF bulge factor (`tan(theta/4)`).
+@derive(Copy)
+pub struct PolyVertex {
+    x: f64,
+    y: f64,
+    bulge: f64,
+}
+
+/// Axis-aligned 2D bounding box.
+@derive(Copy)
+pub struct BBox {
+    valid: bool,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+}
+
+/// Returns an empty invalid bounding box.
+pub fn empty_bbox() -> BBox {
+    BBox { valid: false, min_x: 0.0, min_y: 0.0, max_x: 0.0, max_y: 0.0 }
+}
+
+/// Expands a bounding box to include `(x, y)`.
+pub fn bbox_include(mut b: BBox, x: f64, y: f64) {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        return
+    }
+    if !b.valid {
+        b.valid = true
+        b.min_x = x
+        b.max_x = x
+        b.min_y = y
+        b.max_y = y
+    } else {
+        if x < b.min_x { b.min_x = x }
+        if x > b.max_x { b.max_x = x }
+        if y < b.min_y { b.min_y = y }
+        if y > b.max_y { b.max_y = y }
+    }
+}
+
+/// Bounding box width (`0.0` if invalid).
+pub fn bbox_width(b: BBox) -> f64 {
+    if b.valid { b.max_x - b.min_x } else { 0.0 }
+}
+
+/// Bounding box height (`0.0` if invalid).
+pub fn bbox_height(b: BBox) -> f64 {
+    if b.valid { b.max_y - b.min_y } else { 0.0 }
+}
+
+/// Supported DXF entity kinds.
+pub enum EntityKind {
+    Line { x1: f64, y1: f64, x2: f64, y2: f64 },
+    Polyline { closed: bool, is_lw: bool, vertices: Vec<PolyVertex> },
+    Circle { cx: f64, cy: f64, r: f64 },
+    Arc { cx: f64, cy: f64, r: f64, start_deg: f64, end_deg: f64 },
+    Text { x: f64, y: f64, height: f64, text: str, is_mtext: bool },
+}
+
+/// A DXF entity with its layer name and geometry.
+pub struct Entity {
+    layer: str,
+    kind: EntityKind,
+}
+
+/// Parsed ASCII DXF document.
+pub struct DxfDoc {
+    version: str,
+    units: i64,
+    entities: Vec<Entity>,
+    bbox: BBox,
+}
+
+/// Aggregated statistics for a DXF document.
+pub struct DxfStats {
+    version: str,
+    units: i64,
+    total_entities: u64,
+    lines: u64,
+    lwpolylines: u64,
+    polylines: u64,
+    circles: u64,
+    arcs: u64,
+    texts: u64,
+    mtexts: u64,
+    bbox: BBox,
+    layer_counts: std.SecureMap<str, u64>,
+}
+
+priv struct DxfPair {
+    code: i64,
+    value: str,
+}
+
+priv fn strip_cr(s: str) -> str {
+    let n = s.len()
+    if n > 0 && std.text.byte(s, n - 1) == 0x0D {
+        legacy_fmt.common.slice_str(s, 0, n - 1)
+    } else {
+        s
+    }
+}
+
+priv fn read_line_at(text: str, mut pos: u64) -> Option<str> {
+    let n = text.len()
+    if pos >= n {
+        return Option.None
+    }
+    let start = pos
+    while pos < n && std.text.byte(text, pos) != 0x0A {
+        pos = pos + 1
+    }
+    let end = pos
+    if pos < n && std.text.byte(text, pos) == 0x0A {
+        pos = pos + 1
+    }
+    Option.Some(strip_cr(legacy_fmt.common.slice_str(text, start, end)))
+}
+
+priv fn next_pair(text: str, mut pos: u64) -> Option<DxfPair> fails { legacy_fmt.common.FormatError } {
+    let n = text.len()
+    while pos < n {
+        let code_start = pos
+        while pos < n && std.text.byte(text, pos) != 0x0A {
+            pos = pos + 1
+        }
+        let code_end = pos
+        if pos < n {
+            pos = pos + 1
+        }
+        let code_line = legacy_fmt.common.trim_ascii(strip_cr(legacy_fmt.common.slice_str(text, code_start, code_end)))
+        if code_line.len() == 0 {
+            continue
+        }
+        let code = try {
+            legacy_fmt.common.parse_i64_trimmed(code_line)?
+        } catch {
+            legacy_fmt.common.FormatError { .. } => fail legacy_fmt.common.err("invalid DXF group code", code_start),
+        }
+        if pos >= n {
+            return Option.Some(DxfPair { code: code, value: "" })
+        }
+        let val_start = pos
+        while pos < n && std.text.byte(text, pos) != 0x0A {
+            pos = pos + 1
+        }
+        let val_end = pos
+        if pos < n {
+            pos = pos + 1
+        }
+        let val_line = strip_cr(legacy_fmt.common.slice_str(text, val_start, val_end))
+        return Option.Some(DxfPair { code: code, value: val_line })
+    }
+    Option.None
+}
+
+/// Strips basic AutoCAD MTEXT formatting codes (e.g. `\P`, `{\fArial;...}`, `\C1;`, `\H2x;`, `\{`, `\}`).
+pub fn strip_mtext_formatting(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(raw, i)
+        if b == 0x7B || b == 0x7D {
+            i = i + 1
+            continue
+        }
+        if b == 0x5C && i + 1 < n {
+            let next = std.text.byte(raw, i + 1)
+            if next == 0x5C || next == 0x7B || next == 0x7D {
+                out.push_byte(next)
+                i = i + 2
+                continue
+            }
+            if next == 0x50 || next == 0x70 {
+                out.push_byte(0x20)
+                i = i + 2
+                continue
+            }
+            if next == 0x7E {
+                out.push_byte(0x20)
+                i = i + 2
+                continue
+            }
+            // Value-bearing control codes ending in ';'
+            if next == 0x66 || next == 0x46 || next == 0x43 || next == 0x63 || next == 0x48 || next == 0x68 || next == 0x41 || next == 0x61 || next == 0x57 || next == 0x77 || next == 0x54 || next == 0x74 || next == 0x51 || next == 0x71 || next == 0x53 || next == 0x73 {
+                i = i + 2
+                while i < n && std.text.byte(raw, i) != 0x3B {
+                    i = i + 1
+                }
+                if i < n {
+                    i = i + 1
+                }
+                continue
+            }
+            // Toggle codes: \L \l \O \o \K \k
+            if next == 0x4C || next == 0x6C || next == 0x4F || next == 0x6F || next == 0x4B || next == 0x6B {
+                i = i + 2
+                continue
+            }
+            out.push_byte(next)
+            i = i + 2
+            continue
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    try { out.into_str()? } catch { std.Malformed { .. } => raw }
+}
+
+priv fn norm_deg(deg: f64) -> f64 {
+    let d = deg
+    while d < 0.0 {
+        d = d + 360.0
+    }
+    while d >= 360.0 {
+        d = d - 360.0
+    }
+    d
+}
+
+priv fn angle_in_ccw_arc(angle: f64, start_deg: f64, end_deg: f64) -> bool {
+    let a = norm_deg(angle)
+    let s = norm_deg(start_deg)
+    let e = norm_deg(end_deg)
+    if s <= e {
+        a >= s && a <= e
+    } else {
+        a >= s || a <= e
+    }
+}
+
+priv fn deg_to_rad(deg: f64) -> f64 {
+    deg * std.f64.PI / 180.0
+}
+
+priv fn update_bbox_entity(mut bbox: BBox, kind: EntityKind) {
+    match kind {
+        EntityKind.Line { x1, y1, x2, y2 } => {
+            bbox_include(mut bbox, x1, y1)
+            bbox_include(mut bbox, x2, y2)
+        },
+        EntityKind.Polyline { closed, is_lw, vertices } => {
+            let _ = closed
+            let _ = is_lw
+            let i: u64 = 0
+            while i < vertices.len() {
+                bbox_include(mut bbox, vertices[i].x, vertices[i].y)
+                i = i + 1
+            }
+        },
+        EntityKind.Circle { cx, cy, r } => {
+            let rr = std.f64.abs(r)
+            bbox_include(mut bbox, cx - rr, cy - rr)
+            bbox_include(mut bbox, cx + rr, cy + rr)
+        },
+        EntityKind.Arc { cx, cy, r, start_deg, end_deg } => {
+            let rr = std.f64.abs(r)
+            let sr = deg_to_rad(start_deg)
+            let er = deg_to_rad(end_deg)
+            bbox_include(mut bbox, cx + rr * std.f64.cos(sr), cy + rr * std.f64.sin(sr))
+            bbox_include(mut bbox, cx + rr * std.f64.cos(er), cy + rr * std.f64.sin(er))
+            if angle_in_ccw_arc(0.0, start_deg, end_deg) {
+                bbox_include(mut bbox, cx + rr, cy)
+            }
+            if angle_in_ccw_arc(90.0, start_deg, end_deg) {
+                bbox_include(mut bbox, cx, cy + rr)
+            }
+            if angle_in_ccw_arc(180.0, start_deg, end_deg) {
+                bbox_include(mut bbox, cx - rr, cy)
+            }
+            if angle_in_ccw_arc(270.0, start_deg, end_deg) {
+                bbox_include(mut bbox, cx, cy - rr)
+            }
+        },
+        EntityKind.Text { x, y, height, text, is_mtext } => {
+            let _ = text
+            let _ = is_mtext
+            bbox_include(mut bbox, x, y)
+            if height > 0.0 {
+                bbox_include(mut bbox, x, y + height)
+            }
+        },
+    }
+}
+
+priv fn push_entity(mut entities: Vec<Entity>, mut bbox: BBox, layer: str, move kind: EntityKind) fails { legacy_fmt.common.FormatError } {
+    if entities.len() >= MAX_DXF_ENTITIES {
+        fail legacy_fmt.common.err("DXF entity count exceeds maximum limit", entities.len())
+    }
+    update_bbox_entity(mut bbox, kind)
+    let clean_layer = if layer.len() == 0 { "0" } else { layer.clone() }
+    entities.push(Entity { layer: clean_layer, kind: kind })
+}
+
+priv fn parse_float_or_zero(s: str) -> f64 {
+    try { legacy_fmt.common.parse_f64_trimmed(s)? } catch { legacy_fmt.common.FormatError { .. } => 0.0 }
+}
+
+priv fn parse_int_or_zero(s: str) -> i64 {
+    try { legacy_fmt.common.parse_i64_trimmed(s)? } catch { legacy_fmt.common.FormatError { .. } => 0 }
+}
+
+/// Parses an ASCII DXF document string into a `DxfDoc`.
+pub fn parse_dxf(text: str) -> DxfDoc fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.common.check_input_len(text.len())?
+    let version = ""
+    let units: i64 = 0
+    let entities: Vec<Entity> = Vec.new()
+    let bbox = empty_bbox()
+
+    let section = ""
+    let header_var = ""
+    let pending_section_name = false
+
+    // Current entity state
+    let ent_type = ""
+    let ent_layer = "0"
+    let x1 = 0.0
+    let y1 = 0.0
+    let x2 = 0.0
+    let y2 = 0.0
+    let rad = 0.0
+    let start_deg = 0.0
+    let end_deg = 0.0
+    let height = 1.0
+    let text_val = ""
+    let poly_flags: i64 = 0
+    let poly_verts: Vec<PolyVertex> = Vec.new()
+    let has_vx = false
+    let cur_vx = 0.0
+    let cur_vy = 0.0
+    let cur_bulge = 0.0
+
+    // Classic POLYLINE state
+    let in_classic_poly = false
+    let in_vertex = false
+    let classic_layer = "0"
+    let classic_flags: i64 = 0
+    let classic_verts: Vec<PolyVertex> = Vec.new()
+    let v_x = 0.0
+    let v_y = 0.0
+    let v_bulge = 0.0
+
+    let pos: u64 = 0
+    while true {
+        let maybe_pair = next_pair(text, mut pos)?
+        if maybe_pair is Option.None {
+            break
+        }
+        let pair = match maybe_pair {
+            Option.Some(p) => p,
+            Option.None => break,
+        }
+        let code = pair.code
+        let val = pair.value
+        let tval = legacy_fmt.common.trim_ascii(val)
+
+        if code == 0 {
+            // Flush current simple entity if in ENTITIES
+            if section == "ENTITIES" {
+                if in_vertex {
+                    if classic_verts.len() >= MAX_POLYLINE_VERTS {
+                        fail legacy_fmt.common.err("DXF polyline vertex count exceeds limit", pos)
+                    }
+                    classic_verts.push(PolyVertex { x: v_x, y: v_y, bulge: v_bulge })
+                    in_vertex = false
+                }
+                if ent_type == "LINE" {
+                    push_entity(mut entities, mut bbox, ent_layer, EntityKind.Line { x1: x1, y1: y1, x2: x2, y2: y2 })?
+                } else if ent_type == "LWPOLYLINE" {
+                    if has_vx {
+                        if poly_verts.len() >= MAX_POLYLINE_VERTS {
+                            fail legacy_fmt.common.err("DXF LWPOLYLINE vertex count exceeds limit", pos)
+                        }
+                        poly_verts.push(PolyVertex { x: cur_vx, y: cur_vy, bulge: cur_bulge })
+                        has_vx = false
+                    }
+                    let closed = (poly_flags & 1) != 0
+                    let moved_verts = std.mem.replace(mut poly_verts, Vec.new())
+                    push_entity(mut entities, mut bbox, ent_layer, EntityKind.Polyline { closed: closed, is_lw: true, vertices: moved_verts })?
+                } else if ent_type == "CIRCLE" {
+                    push_entity(mut entities, mut bbox, ent_layer, EntityKind.Circle { cx: x1, cy: y1, r: rad })?
+                } else if ent_type == "ARC" {
+                    push_entity(mut entities, mut bbox, ent_layer, EntityKind.Arc { cx: x1, cy: y1, r: rad, start_deg: start_deg, end_deg: end_deg })?
+                } else if ent_type == "TEXT" {
+                    push_entity(mut entities, mut bbox, ent_layer, EntityKind.Text { x: x1, y: y1, height: height, text: text_val.clone(), is_mtext: false })?
+                } else if ent_type == "MTEXT" {
+                    push_entity(mut entities, mut bbox, ent_layer, EntityKind.Text { x: x1, y: y1, height: height, text: strip_mtext_formatting(text_val), is_mtext: true })?
+                }
+                ent_type = ""
+            }
+
+            if legacy_fmt.common.eq_ascii_ci(tval, "SECTION") {
+                pending_section_name = true
+                section = ""
+                header_var = ""
+                continue
+            }
+            if legacy_fmt.common.eq_ascii_ci(tval, "ENDSEC") {
+                if in_classic_poly {
+                    let closed = (classic_flags & 1) != 0
+                    let moved_c = std.mem.replace(mut classic_verts, Vec.new())
+                    push_entity(mut entities, mut bbox, classic_layer, EntityKind.Polyline { closed: closed, is_lw: false, vertices: moved_c })?
+                    in_classic_poly = false
+                }
+                section = ""
+                header_var = ""
+                pending_section_name = false
+                continue
+            }
+            if legacy_fmt.common.eq_ascii_ci(tval, "EOF") {
+                break
+            }
+
+            if section == "ENTITIES" {
+                let upper = std.text.ascii_upper_str(tval)
+                if upper == "POLYLINE" {
+                    if in_classic_poly {
+                        let closed = (classic_flags & 1) != 0
+                        let moved_c = std.mem.replace(mut classic_verts, Vec.new())
+                        push_entity(mut entities, mut bbox, classic_layer, EntityKind.Polyline { closed: closed, is_lw: false, vertices: moved_c })?
+                    }
+                    in_classic_poly = true
+                    in_vertex = false
+                    classic_layer = "0"
+                    classic_flags = 0
+                    classic_verts = Vec.new()
+                    ent_type = "POLYLINE_HDR"
+                } else if upper == "VERTEX" && in_classic_poly {
+                    in_vertex = true
+                    v_x = 0.0
+                    v_y = 0.0
+                    v_bulge = 0.0
+                    ent_type = "VERTEX"
+                } else if upper == "SEQEND" && in_classic_poly {
+                    let closed = (classic_flags & 1) != 0
+                    let moved_c = std.mem.replace(mut classic_verts, Vec.new())
+                    push_entity(mut entities, mut bbox, classic_layer, EntityKind.Polyline { closed: closed, is_lw: false, vertices: moved_c })?
+                    in_classic_poly = false
+                    in_vertex = false
+                    ent_type = ""
+                } else if upper == "LINE" || upper == "LWPOLYLINE" || upper == "CIRCLE" || upper == "ARC" || upper == "TEXT" || upper == "MTEXT" {
+                    ent_type = upper
+                    ent_layer = "0"
+                    x1 = 0.0
+                    y1 = 0.0
+                    x2 = 0.0
+                    y2 = 0.0
+                    rad = 0.0
+                    start_deg = 0.0
+                    end_deg = 0.0
+                    height = 1.0
+                    text_val = ""
+                    poly_flags = 0
+                    poly_verts = Vec.new()
+                    has_vx = false
+                    cur_vx = 0.0
+                    cur_vy = 0.0
+                    cur_bulge = 0.0
+                } else {
+                    ent_type = ""
+                }
+            }
+            continue
+        }
+
+        if pending_section_name && code == 2 {
+            section = std.text.ascii_upper_str(tval)
+            pending_section_name = false
+            continue
+        }
+
+        if section == "HEADER" {
+            if code == 9 {
+                header_var = std.text.ascii_upper_str(tval)
+            } else if header_var == "$$ACADVER" && code == 1 {
+                version = tval
+            } else if header_var == "$$INSUNITS" && code == 70 {
+                units = parse_int_or_zero(tval)
+            }
+            continue
+        }
+
+        if section == "ENTITIES" {
+            if ent_type == "POLYLINE_HDR" {
+                if code == 8 {
+                    classic_layer = tval
+                } else if code == 70 {
+                    classic_flags = parse_int_or_zero(tval)
+                }
+                continue
+            }
+            if ent_type == "VERTEX" {
+                if code == 10 {
+                    v_x = parse_float_or_zero(tval)
+                } else if code == 20 {
+                    v_y = parse_float_or_zero(tval)
+                } else if code == 42 {
+                    v_bulge = parse_float_or_zero(tval)
+                }
+                continue
+            }
+            if ent_type.len() == 0 {
+                continue
+            }
+            if code == 8 {
+                ent_layer = tval
+                continue
+            }
+            if ent_type == "LINE" {
+                match code {
+                    10 => x1 = parse_float_or_zero(tval),
+                    20 => y1 = parse_float_or_zero(tval),
+                    11 => x2 = parse_float_or_zero(tval),
+                    21 => y2 = parse_float_or_zero(tval),
+                    _ => {},
+                }
+            } else if ent_type == "LWPOLYLINE" {
+                match code {
+                    70 => poly_flags = parse_int_or_zero(tval),
+                    10 => {
+                        if has_vx {
+                            if poly_verts.len() >= MAX_POLYLINE_VERTS {
+                                fail legacy_fmt.common.err("DXF LWPOLYLINE vertex count exceeds limit", pos)
+                            }
+                            poly_verts.push(PolyVertex { x: cur_vx, y: cur_vy, bulge: cur_bulge })
+                        }
+                        has_vx = true
+                        cur_vx = parse_float_or_zero(tval)
+                        cur_vy = 0.0
+                        cur_bulge = 0.0
+                    },
+                    20 => cur_vy = parse_float_or_zero(tval),
+                    42 => cur_bulge = parse_float_or_zero(tval),
+                    _ => {},
+                }
+            } else if ent_type == "CIRCLE" {
+                match code {
+                    10 => x1 = parse_float_or_zero(tval),
+                    20 => y1 = parse_float_or_zero(tval),
+                    40 => rad = parse_float_or_zero(tval),
+                    _ => {},
+                }
+            } else if ent_type == "ARC" {
+                match code {
+                    10 => x1 = parse_float_or_zero(tval),
+                    20 => y1 = parse_float_or_zero(tval),
+                    40 => rad = parse_float_or_zero(tval),
+                    50 => start_deg = parse_float_or_zero(tval),
+                    51 => end_deg = parse_float_or_zero(tval),
+                    _ => {},
+                }
+            } else if ent_type == "TEXT" || ent_type == "MTEXT" {
+                match code {
+                    10 => x1 = parse_float_or_zero(tval),
+                    20 => y1 = parse_float_or_zero(tval),
+                    40 => height = parse_float_or_zero(tval),
+                    1 => text_val = val,
+                    3 => {
+                        let tmp = std.bytes.Bytes.new()
+                        tmp.push_str(text_val)
+                        tmp.push_str(val)
+                        text_val = try { tmp.into_str()? } catch { std.Malformed { .. } => text_val.clone() }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+
+    // Flush trailing entity if EOF was omitted
+    if section == "ENTITIES" {
+        if in_vertex {
+            classic_verts.push(PolyVertex { x: v_x, y: v_y, bulge: v_bulge })
+        }
+        if ent_type == "LINE" {
+            push_entity(mut entities, mut bbox, ent_layer, EntityKind.Line { x1: x1, y1: y1, x2: x2, y2: y2 })?
+        } else if ent_type == "LWPOLYLINE" {
+            if has_vx {
+                poly_verts.push(PolyVertex { x: cur_vx, y: cur_vy, bulge: cur_bulge })
+            }
+            let closed = (poly_flags & 1) != 0
+            let moved_verts = std.mem.replace(mut poly_verts, Vec.new())
+            push_entity(mut entities, mut bbox, ent_layer, EntityKind.Polyline { closed: closed, is_lw: true, vertices: moved_verts })?
+        } else if ent_type == "CIRCLE" {
+            push_entity(mut entities, mut bbox, ent_layer, EntityKind.Circle { cx: x1, cy: y1, r: rad })?
+        } else if ent_type == "ARC" {
+            push_entity(mut entities, mut bbox, ent_layer, EntityKind.Arc { cx: x1, cy: y1, r: rad, start_deg: start_deg, end_deg: end_deg })?
+        } else if ent_type == "TEXT" {
+            push_entity(mut entities, mut bbox, ent_layer, EntityKind.Text { x: x1, y: y1, height: height, text: text_val.clone(), is_mtext: false })?
+        } else if ent_type == "MTEXT" {
+            push_entity(mut entities, mut bbox, ent_layer, EntityKind.Text { x: x1, y: y1, height: height, text: strip_mtext_formatting(text_val), is_mtext: true })?
+        }
+        if in_classic_poly {
+            let closed = (classic_flags & 1) != 0
+            let moved_c = std.mem.replace(mut classic_verts, Vec.new())
+            push_entity(mut entities, mut bbox, classic_layer, EntityKind.Polyline { closed: closed, is_lw: false, vertices: moved_c })?
+        }
+    }
+
+    DxfDoc { version: version, units: units, entities: entities, bbox: bbox }
+}
+
+priv fn inc_layer(mut m: std.SecureMap<str, u64>, layer: str) {
+    let idx = m.ensure_str(layer, 0)
+    m.with_value_mut(idx, |mut v| {
+        v = v + 1
+    })
+}
+
+/// Computes DXF document statistics using a caller-supplied SipHash key.
+pub fn compute_stats_with_key(doc: DxfDoc, key: std.crypto.SipKey) -> DxfStats {
+    let layers: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let lines: u64 = 0
+    let lwpolylines: u64 = 0
+    let polylines: u64 = 0
+    let circles: u64 = 0
+    let arcs: u64 = 0
+    let texts: u64 = 0
+    let mtexts: u64 = 0
+    let i: u64 = 0
+    while i < doc.entities.len() {
+        let ent = doc.entities[i]
+        inc_layer(mut layers, ent.layer)
+        match ent.kind {
+            EntityKind.Line { .. } => lines = lines + 1,
+            EntityKind.Polyline { closed, is_lw, vertices } => {
+                let _ = closed
+                let _ = vertices
+                if is_lw { lwpolylines = lwpolylines + 1 } else { polylines = polylines + 1 }
+            },
+            EntityKind.Circle { .. } => circles = circles + 1,
+            EntityKind.Arc { .. } => arcs = arcs + 1,
+            EntityKind.Text { x, y, height, text, is_mtext } => {
+                let _ = x
+                let _ = y
+                let _ = height
+                let _ = text
+                if is_mtext { mtexts = mtexts + 1 } else { texts = texts + 1 }
+            },
+        }
+        i = i + 1
+    }
+    DxfStats {
+        version: doc.version.clone(),
+        units: doc.units,
+        total_entities: doc.entities.len(),
+        lines: lines,
+        lwpolylines: lwpolylines,
+        polylines: polylines,
+        circles: circles,
+        arcs: arcs,
+        texts: texts,
+        mtexts: mtexts,
+        bbox: doc.bbox,
+        layer_counts: layers,
+    }
+}
+
+/// Computes DXF document statistics using a deterministic input-derived SipHash key.
+pub fn compute_stats(doc: DxfDoc) -> DxfStats {
+    let key = legacy_fmt.common.derive_sip_key_str("legacy_fmt.dxf.layers", doc.version)
+    compute_stats_with_key(doc, key)
+}
+
+/// Serializes DXF document statistics as valid JSON using an explicit SipHash key.
+pub fn stats_json_with_key(doc: DxfDoc, key: std.crypto.SipKey) -> str fails { legacy_fmt.common.FormatError } {
+    let stats = compute_stats_with_key(doc, key)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":")
+    legacy_fmt.common.push_json_string(mut out, stats.version)
+    out.push_str(",\"units\":")
+    out.push_i64(stats.units)
+    out.push_str(",\"total_entities\":")
+    out.push_u64(stats.total_entities)
+    out.push_str(",\"counts\":{\"line\":")
+    out.push_u64(stats.lines)
+    out.push_str(",\"lwpolyline\":")
+    out.push_u64(stats.lwpolylines)
+    out.push_str(",\"polyline\":")
+    out.push_u64(stats.polylines)
+    out.push_str(",\"circle\":")
+    out.push_u64(stats.circles)
+    out.push_str(",\"arc\":")
+    out.push_u64(stats.arcs)
+    out.push_str(",\"text\":")
+    out.push_u64(stats.texts)
+    out.push_str(",\"mtext\":")
+    out.push_u64(stats.mtexts)
+    out.push_str("},\"layers\":{")
+    let first = true
+    stats.layer_counts.for_each(|k, v| {
+        if !first {
+            out.push_byte(0x2C)
+        }
+        first = false
+        legacy_fmt.common.push_json_string(mut out, k)
+        out.push_byte(0x3A)
+        out.push_u64(v)
+    })
+    out.push_str("},\"bbox\":{\"valid\":")
+    out.push_str(if stats.bbox.valid { "true" } else { "false" })
+    out.push_str(",\"min_x\":")
+    legacy_fmt.common.push_f64(mut out, stats.bbox.min_x)
+    out.push_str(",\"min_y\":")
+    legacy_fmt.common.push_f64(mut out, stats.bbox.min_y)
+    out.push_str(",\"max_x\":")
+    legacy_fmt.common.push_f64(mut out, stats.bbox.max_x)
+    out.push_str(",\"max_y\":")
+    legacy_fmt.common.push_f64(mut out, stats.bbox.max_y)
+    out.push_str(",\"width\":")
+    legacy_fmt.common.push_f64(mut out, bbox_width(stats.bbox))
+    out.push_str(",\"height\":")
+    legacy_fmt.common.push_f64(mut out, bbox_height(stats.bbox))
+    out.push_str("}}")
+    legacy_fmt.common.check_output_len(out.len())?
+    legacy_fmt.common.bytes_to_str(move out)?
+}
+
+/// Serializes DXF document statistics as valid JSON.
+pub fn stats_json(doc: DxfDoc) -> str fails { legacy_fmt.common.FormatError } {
+    let key = legacy_fmt.common.derive_sip_key_str("legacy_fmt.dxf.stats", doc.version)
+    stats_json_with_key(doc, key)?
+}
+
+priv fn push_svg_bulge_segment(mut out: std.bytes.Bytes, x1: f64, y1: f64, x2: f64, y2: f64, bulge: f64, max_y: f64) {
+    let sy2 = max_y - y2
+    if std.f64.abs(bulge) < 0.0000001 {
+        out.push_str(" L ")
+        legacy_fmt.common.push_f64(mut out, x2)
+        out.push_byte(0x20)
+        legacy_fmt.common.push_f64(mut out, sy2)
+        return
+    }
+    let dx = x2 - x1
+    let dy = y2 - y1
+    let chord = std.f64.sqrt(dx * dx + dy * dy)
+    if chord < 0.0000001 {
+        return
+    }
+    let abs_b = std.f64.abs(bulge)
+    let r = chord * (1.0 + abs_b * abs_b) / (4.0 * abs_b)
+    let large_arc = if abs_b > 1.0 { "1" } else { "0" }
+    // Positive DXF bulge = CCW in Y-up -> CCW in SVG Y-down => sweep=0
+    let sweep = if bulge > 0.0 { "0" } else { "1" }
+    out.push_str(" A ")
+    legacy_fmt.common.push_f64(mut out, r)
+    out.push_byte(0x20)
+    legacy_fmt.common.push_f64(mut out, r)
+    out.push_str(" 0 ")
+    out.push_str(large_arc)
+    out.push_byte(0x20)
+    out.push_str(sweep)
+    out.push_byte(0x20)
+    legacy_fmt.common.push_f64(mut out, x2)
+    out.push_byte(0x20)
+    legacy_fmt.common.push_f64(mut out, sy2)
+}
+
+/// Renders a parsed `DxfDoc` to a standalone SVG string with automatic padded viewBox and Y-flip.
+pub fn to_svg(doc: DxfDoc) -> str fails { legacy_fmt.common.FormatError } {
+    let b = doc.bbox
+    let w = if b.valid { bbox_width(b) } else { 100.0 }
+    let h = if b.valid { bbox_height(b) } else { 100.0 }
+    let span = std.f64.max(w, h)
+    let pad = if span > 0.0 { span * 0.05 } else { 5.0 }
+    let stroke_w = if span > 0.0 { std.f64.max(span * 0.002, 0.1) } else { 1.0 }
+    let vb_min_x = if b.valid { b.min_x - pad } else { -pad }
+    let vb_min_y = -pad
+    let vb_w = w + 2.0 * pad
+    let vb_h = h + 2.0 * pad
+    let flip_y = if b.valid { b.max_y } else { 0.0 }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"")
+    legacy_fmt.common.push_f64(mut out, vb_min_x)
+    out.push_byte(0x20)
+    legacy_fmt.common.push_f64(mut out, vb_min_y)
+    out.push_byte(0x20)
+    legacy_fmt.common.push_f64(mut out, vb_w)
+    out.push_byte(0x20)
+    legacy_fmt.common.push_f64(mut out, vb_h)
+    out.push_str("\" fill=\"none\" stroke=\"#111111\" stroke-width=\"")
+    legacy_fmt.common.push_f64(mut out, stroke_w)
+    out.push_str("\" stroke-linecap=\"round\" stroke-linejoin=\"round\">\n")
+
+    let i: u64 = 0
+    while i < doc.entities.len() {
+        let ent = doc.entities[i]
+        match ent.kind {
+            EntityKind.Line { x1, y1, x2, y2 } => {
+                out.push_str("  <line data-layer=\"")
+                legacy_fmt.common.push_xml_escaped(mut out, ent.layer)
+                out.push_str("\" x1=\"")
+                legacy_fmt.common.push_f64(mut out, x1)
+                out.push_str("\" y1=\"")
+                legacy_fmt.common.push_f64(mut out, flip_y - y1)
+                out.push_str("\" x2=\"")
+                legacy_fmt.common.push_f64(mut out, x2)
+                out.push_str("\" y2=\"")
+                legacy_fmt.common.push_f64(mut out, flip_y - y2)
+                out.push_str("\"/>\n")
+            },
+            EntityKind.Polyline { closed, is_lw, vertices } => {
+                let _ = is_lw
+                if vertices.len() > 0 {
+                    out.push_str("  <path data-layer=\"")
+                    legacy_fmt.common.push_xml_escaped(mut out, ent.layer)
+                    out.push_str("\" d=\"M ")
+                    legacy_fmt.common.push_f64(mut out, vertices[0].x)
+                    out.push_byte(0x20)
+                    legacy_fmt.common.push_f64(mut out, flip_y - vertices[0].y)
+                    let v: u64 = 0
+                    while v + 1 < vertices.len() {
+                        push_svg_bulge_segment(mut out, vertices[v].x, vertices[v].y, vertices[v + 1].x, vertices[v + 1].y, vertices[v].bulge, flip_y)
+                        v = v + 1
+                    }
+                    if closed && vertices.len() > 1 {
+                        let last = vertices.len() - 1
+                        push_svg_bulge_segment(mut out, vertices[last].x, vertices[last].y, vertices[0].x, vertices[0].y, vertices[last].bulge, flip_y)
+                        out.push_str(" Z")
+                    }
+                    out.push_str("\"/>\n")
+                }
+            },
+            EntityKind.Circle { cx, cy, r } => {
+                out.push_str("  <circle data-layer=\"")
+                legacy_fmt.common.push_xml_escaped(mut out, ent.layer)
+                out.push_str("\" cx=\"")
+                legacy_fmt.common.push_f64(mut out, cx)
+                out.push_str("\" cy=\"")
+                legacy_fmt.common.push_f64(mut out, flip_y - cy)
+                out.push_str("\" r=\"")
+                legacy_fmt.common.push_f64(mut out, std.f64.abs(r))
+                out.push_str("\"/>\n")
+            },
+            EntityKind.Arc { cx, cy, r, start_deg, end_deg } => {
+                let rr = std.f64.abs(r)
+                let sweep_deg = norm_deg(end_deg - start_deg)
+                let sr = deg_to_rad(start_deg)
+                let er = deg_to_rad(end_deg)
+                let sx = cx + rr * std.f64.cos(sr)
+                let sy = flip_y - (cy + rr * std.f64.sin(sr))
+                let ex = cx + rr * std.f64.cos(er)
+                let ey = flip_y - (cy + rr * std.f64.sin(er))
+                let large_arc = if sweep_deg > 180.0 { "1" } else { "0" }
+                out.push_str("  <path data-layer=\"")
+                legacy_fmt.common.push_xml_escaped(mut out, ent.layer)
+                out.push_str("\" d=\"M ")
+                legacy_fmt.common.push_f64(mut out, sx)
+                out.push_byte(0x20)
+                legacy_fmt.common.push_f64(mut out, sy)
+                out.push_str(" A ")
+                legacy_fmt.common.push_f64(mut out, rr)
+                out.push_byte(0x20)
+                legacy_fmt.common.push_f64(mut out, rr)
+                out.push_str(" 0 ")
+                out.push_str(large_arc)
+                out.push_str(" 0 ")
+                legacy_fmt.common.push_f64(mut out, ex)
+                out.push_byte(0x20)
+                legacy_fmt.common.push_f64(mut out, ey)
+                out.push_str("\"/>\n")
+            },
+            EntityKind.Text { x, y, height, text, is_mtext } => {
+                let _ = is_mtext
+                let fsz = if height > 0.0 { height } else { std.f64.max(span * 0.025, 1.0) }
+                out.push_str("  <text data-layer=\"")
+                legacy_fmt.common.push_xml_escaped(mut out, ent.layer)
+                out.push_str("\" x=\"")
+                legacy_fmt.common.push_f64(mut out, x)
+                out.push_str("\" y=\"")
+                legacy_fmt.common.push_f64(mut out, flip_y - y)
+                out.push_str("\" font-size=\"")
+                legacy_fmt.common.push_f64(mut out, fsz)
+                out.push_str("\" fill=\"#111111\" stroke=\"none\">")
+                legacy_fmt.common.push_xml_escaped(mut out, text)
+                out.push_str("</text>\n")
+            },
+        }
+        i = i + 1
+    }
+
+    out.push_str("</svg>\n")
+    legacy_fmt.common.check_output_len(out.len())?
+    legacy_fmt.common.bytes_to_str(move out)?
+}
+
+priv fn push_pair(mut out: std.bytes.Bytes, code: i64, val: str) {
+    out.push_i64(code)
+    out.push_byte(0x0A)
+    out.push_str(val)
+    out.push_byte(0x0A)
+}
+
+priv fn push_pair_f64(mut out: std.bytes.Bytes, code: i64, val: f64) {
+    out.push_i64(code)
+    out.push_byte(0x0A)
+    legacy_fmt.common.push_f64(mut out, val)
+    out.push_byte(0x0A)
+}
+
+priv fn push_pair_i64(mut out: std.bytes.Bytes, code: i64, val: i64) {
+    out.push_i64(code)
+    out.push_byte(0x0A)
+    out.push_i64(val)
+    out.push_byte(0x0A)
+}
+
+/// Writes a `DxfDoc` back out as clean ASCII DXF for round-trip interchange.
+pub fn write_dxf(doc: DxfDoc) -> str fails { legacy_fmt.common.FormatError } {
+    let out = std.bytes.Bytes.new()
+    push_pair(mut out, 0, "SECTION")
+    push_pair(mut out, 2, "HEADER")
+    if doc.version.len() > 0 {
+        push_pair(mut out, 9, "$$ACADVER")
+        push_pair(mut out, 1, doc.version)
+    }
+    push_pair(mut out, 9, "$$INSUNITS")
+    push_pair_i64(mut out, 70, doc.units)
+    push_pair(mut out, 0, "ENDSEC")
+
+    push_pair(mut out, 0, "SECTION")
+    push_pair(mut out, 2, "ENTITIES")
+    let i: u64 = 0
+    while i < doc.entities.len() {
+        let ent = doc.entities[i]
+        match ent.kind {
+            EntityKind.Line { x1, y1, x2, y2 } => {
+                push_pair(mut out, 0, "LINE")
+                push_pair(mut out, 8, ent.layer)
+                push_pair_f64(mut out, 10, x1)
+                push_pair_f64(mut out, 20, y1)
+                push_pair_f64(mut out, 11, x2)
+                push_pair_f64(mut out, 21, y2)
+            },
+            EntityKind.Polyline { closed, is_lw, vertices } => {
+                if is_lw {
+                    push_pair(mut out, 0, "LWPOLYLINE")
+                    push_pair(mut out, 8, ent.layer)
+                    push_pair_i64(mut out, 90, vertices.len().to_i64())
+                    push_pair_i64(mut out, 70, if closed { 1 } else { 0 })
+                    let v: u64 = 0
+                    while v < vertices.len() {
+                        push_pair_f64(mut out, 10, vertices[v].x)
+                        push_pair_f64(mut out, 20, vertices[v].y)
+                        if std.f64.abs(vertices[v].bulge) > 0.0000001 {
+                            push_pair_f64(mut out, 42, vertices[v].bulge)
+                        }
+                        v = v + 1
+                    }
+                } else {
+                    push_pair(mut out, 0, "POLYLINE")
+                    push_pair(mut out, 8, ent.layer)
+                    push_pair_i64(mut out, 70, if closed { 1 } else { 0 })
+                    let v: u64 = 0
+                    while v < vertices.len() {
+                        push_pair(mut out, 0, "VERTEX")
+                        push_pair(mut out, 8, ent.layer)
+                        push_pair_f64(mut out, 10, vertices[v].x)
+                        push_pair_f64(mut out, 20, vertices[v].y)
+                        if std.f64.abs(vertices[v].bulge) > 0.0000001 {
+                            push_pair_f64(mut out, 42, vertices[v].bulge)
+                        }
+                        v = v + 1
+                    }
+                    push_pair(mut out, 0, "SEQEND")
+                }
+            },
+            EntityKind.Circle { cx, cy, r } => {
+                push_pair(mut out, 0, "CIRCLE")
+                push_pair(mut out, 8, ent.layer)
+                push_pair_f64(mut out, 10, cx)
+                push_pair_f64(mut out, 20, cy)
+                push_pair_f64(mut out, 40, r)
+            },
+            EntityKind.Arc { cx, cy, r, start_deg, end_deg } => {
+                push_pair(mut out, 0, "ARC")
+                push_pair(mut out, 8, ent.layer)
+                push_pair_f64(mut out, 10, cx)
+                push_pair_f64(mut out, 20, cy)
+                push_pair_f64(mut out, 40, r)
+                push_pair_f64(mut out, 50, start_deg)
+                push_pair_f64(mut out, 51, end_deg)
+            },
+            EntityKind.Text { x, y, height, text, is_mtext } => {
+                push_pair(mut out, 0, if is_mtext { "MTEXT" } else { "TEXT" })
+                push_pair(mut out, 8, ent.layer)
+                push_pair_f64(mut out, 10, x)
+                push_pair_f64(mut out, 20, y)
+                push_pair_f64(mut out, 40, height)
+                push_pair(mut out, 1, text)
+            },
+        }
+        i = i + 1
+    }
+    push_pair(mut out, 0, "ENDSEC")
+    push_pair(mut out, 0, "EOF")
+    legacy_fmt.common.check_output_len(out.len())?
+    legacy_fmt.common.bytes_to_str(move out)?
+}

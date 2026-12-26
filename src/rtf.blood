@@ -1,0 +1,472 @@
+/// Pure-Blood RTF parser converting Rich Text Format to plain text or safe escaped HTML.
+namespace legacy_fmt.rtf;
+
+
+/// Maximum RTF group nesting depth (`{ ... }`).
+pub const MAX_NESTING_DEPTH: u64 = 256;
+
+@derive(Copy)
+priv struct GroupState {
+    skip: bool,
+    uc: u64,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 0x30 && b <= 0x39
+}
+
+priv fn is_skip_destination(word: str) -> bool {
+    word == "fonttbl" ||
+    word == "colortbl" ||
+    word == "stylesheet" ||
+    word == "info" ||
+    word == "pict" ||
+    word == "header" ||
+    word == "footer" ||
+    word == "headerl" ||
+    word == "headerr" ||
+    word == "footerl" ||
+    word == "footerr" ||
+    word == "footnote" ||
+    word == "object" ||
+    word == "fldinst" ||
+    word == "themedata" ||
+    word == "colorschememapping" ||
+    word == "datastore" ||
+    word == "latentstyles" ||
+    word == "listtable" ||
+    word == "listoverridetable" ||
+    word == "revtbl" ||
+    word == "rsidtbl" ||
+    word == "generator" ||
+    word == "xmlnstbl" ||
+    word == "defchp" ||
+    word == "defpap" ||
+    word == "pgdsctbl"
+}
+
+priv fn sync_html_style(
+    mut out: std.bytes.Bytes,
+    mut em_bold: bool,
+    mut em_italic: bool,
+    mut em_underline: bool,
+    want_bold: bool,
+    want_italic: bool,
+    want_underline: bool,
+) {
+    // Close innermost first when turning off or toggling order
+    if em_underline && !want_underline {
+        out.push_str("</u>")
+        em_underline = false
+    }
+    if em_italic && !want_italic {
+        out.push_str("</em>")
+        em_italic = false
+    }
+    if em_bold && !want_bold {
+        out.push_str("</strong>")
+        em_bold = false
+    }
+    if want_bold && !em_bold {
+        out.push_str("<strong>")
+        em_bold = true
+    }
+    if want_italic && !em_italic {
+        out.push_str("<em>")
+        em_italic = true
+    }
+    if want_underline && !em_underline {
+        out.push_str("<u>")
+        em_underline = true
+    }
+}
+
+priv fn convert_rtf(rtf: str, html_mode: bool) -> str fails { legacy_fmt.common.FormatError } {
+    legacy_fmt.common.check_input_len(rtf.len())?
+    let n = rtf.len()
+    let out = std.bytes.Bytes.new()
+    let stack: Vec<GroupState> = Vec.new()
+    let cur = GroupState { skip: false, uc: 1, bold: false, italic: false, underline: false }
+
+    let em_bold = false
+    let em_italic = false
+    let em_underline = false
+    let para_open = false
+    let pending_skip_chars: u64 = 0
+    let just_opened_group = false
+
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(rtf, i)
+
+        if b == 0x7B {
+            // '{' push group
+            if stack.len() >= MAX_NESTING_DEPTH {
+                fail legacy_fmt.common.err("RTF group nesting depth exceeds maximum limit", i)
+            }
+            stack.push(cur)
+            just_opened_group = true
+            i = i + 1
+            continue
+        }
+
+        if b == 0x7D {
+            // '}' pop group
+            just_opened_group = false
+            cur = try { stack.pop()? } catch { std.NotFound { .. } => GroupState { skip: false, uc: 1, bold: false, italic: false, underline: false } }
+            if html_mode && !cur.skip && para_open {
+                sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+            }
+            i = i + 1
+            continue
+        }
+
+        if b == 0x5C {
+            // '\' control word or control symbol
+            if i + 1 >= n {
+                break
+            }
+            let next = std.text.byte(rtf, i + 1)
+            if next == 0x2A {
+                // '\*' ignorable destination
+                cur.skip = true
+                just_opened_group = false
+                i = i + 2
+                continue
+            }
+            if next == 0x27 {
+                // \'hh Windows-1252 hex escape
+                just_opened_group = false
+                if i + 3 < n {
+                    let hi = legacy_fmt.common.hex_nibble(std.text.byte(rtf, i + 2))
+                    let lo = legacy_fmt.common.hex_nibble(std.text.byte(rtf, i + 3))
+                    if hi >= 0 && lo >= 0 {
+                        i = i + 4
+                        if pending_skip_chars > 0 {
+                            pending_skip_chars = pending_skip_chars - 1
+                            continue
+                        }
+                        if !cur.skip {
+                            let byte_val = ((hi << 4) | lo).to_u8()
+                            let cp = legacy_fmt.common.cp1252_byte_to_scalar(byte_val)
+                            if html_mode {
+                                if !para_open {
+                                    out.push_str("<p>")
+                                    para_open = true
+                                }
+                                sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                                if cp == 0x26 {
+                                    out.push_str("&amp;")
+                                } else if cp == 0x3C {
+                                    out.push_str("&lt;")
+                                } else if cp == 0x3E {
+                                    out.push_str("&gt;")
+                                } else if cp == 0x22 {
+                                    out.push_str("&quot;")
+                                } else if cp == 0x27 {
+                                    out.push_str("&#39;")
+                                } else {
+                                    legacy_fmt.common.push_unicode_scalar(mut out, cp)
+                                }
+                            } else {
+                                legacy_fmt.common.push_unicode_scalar(mut out, cp)
+                            }
+                        }
+                        continue
+                    }
+                }
+                i = i + 2
+                continue
+            }
+
+            if !is_ascii_alpha(next) {
+                just_opened_group = false
+                i = i + 2
+                if cur.skip {
+                    continue
+                }
+                if next == 0x5C || next == 0x7B || next == 0x7D {
+                    if pending_skip_chars > 0 {
+                        pending_skip_chars = pending_skip_chars - 1
+                        continue
+                    }
+                    if html_mode {
+                        if !para_open {
+                            out.push_str("<p>")
+                            para_open = true
+                        }
+                        sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                    }
+                    out.push_byte(next)
+                } else if next == 0x7E {
+                    // \~ non-breaking space
+                    if html_mode {
+                        if !para_open {
+                            out.push_str("<p>")
+                            para_open = true
+                        }
+                        sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                        out.push_str("&nbsp;")
+                    } else {
+                        out.push_byte(0x20)
+                    }
+                } else if next == 0x2D {
+                    // \- optional hyphen (ignored in plain text/HTML)
+                } else if next == 0x5F {
+                    // \_ non-breaking hyphen
+                    if html_mode {
+                        if !para_open {
+                            out.push_str("<p>")
+                            para_open = true
+                        }
+                        sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                    }
+                    out.push_byte(0x2D)
+                } else if next == 0x0A || next == 0x0D {
+                    // escaped newline acts like \par
+                    if html_mode {
+                        if para_open {
+                            sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, false, false, false)
+                            out.push_str("</p>\n")
+                            para_open = false
+                        } else {
+                            out.push_str("<p></p>\n")
+                        }
+                    } else {
+                        out.push_byte(0x0A)
+                    }
+                }
+                continue
+            }
+
+            // Parse control word name ([a-zA-Z]+)
+            let wstart = i + 1
+            let wend = wstart
+            while wend < n && is_ascii_alpha(std.text.byte(rtf, wend)) {
+                wend = wend + 1
+            }
+            let word = legacy_fmt.common.slice_str(rtf, wstart, wend)
+            i = wend
+
+            // Optional signed numeric parameter
+            let has_param = false
+            let neg = false
+            let param: i64 = 0
+            if i < n && std.text.byte(rtf, i) == 0x2D {
+                neg = true
+                i = i + 1
+            }
+            while i < n && is_ascii_digit(std.text.byte(rtf, i)) {
+                has_param = true
+                let d = (std.text.byte(rtf, i) - 0x30).to_i64()
+                if param < 100000000 {
+                    param = param * 10 + d
+                }
+                i = i + 1
+            }
+            if neg && has_param {
+                param = -param
+            }
+            // Optional single trailing space delimiter
+            if i < n && std.text.byte(rtf, i) == 0x20 {
+                i = i + 1
+            }
+
+            let was_group_start = just_opened_group
+            just_opened_group = false
+
+            if was_group_start && is_skip_destination(word) {
+                cur.skip = true
+                continue
+            }
+            if cur.skip {
+                continue
+            }
+
+            if word == "uc" {
+                let uc_val = if has_param && param >= 0 { param.to_u64() } else { 1 }
+                cur.uc = if uc_val > 16 { 16 } else { uc_val }
+            } else if word == "u" {
+                if has_param {
+                    let cp_i = if param < 0 { param + 65536 } else { param }
+                    if cp_i >= 0 && cp_i < 1114112 {
+                        let cp = cp_i.to_u32()
+                        if html_mode {
+                            if !para_open {
+                                out.push_str("<p>")
+                                para_open = true
+                            }
+                            sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                            if cp == 0x26 {
+                                out.push_str("&amp;")
+                            } else if cp == 0x3C {
+                                out.push_str("&lt;")
+                            } else if cp == 0x3E {
+                                out.push_str("&gt;")
+                            } else if cp == 0x22 {
+                                out.push_str("&quot;")
+                            } else if cp == 0x27 {
+                                out.push_str("&#39;")
+                            } else {
+                                legacy_fmt.common.push_unicode_scalar(mut out, cp)
+                            }
+                        } else {
+                            legacy_fmt.common.push_unicode_scalar(mut out, cp)
+                        }
+                    }
+                    pending_skip_chars = cur.uc
+                }
+            } else if word == "par" {
+                if html_mode {
+                    if para_open {
+                        sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, false, false, false)
+                        out.push_str("</p>\n")
+                        para_open = false
+                    } else {
+                        out.push_str("<p></p>\n")
+                    }
+                } else {
+                    out.push_byte(0x0A)
+                }
+            } else if word == "pard" {
+                cur.bold = false
+                cur.italic = false
+                cur.underline = false
+                if html_mode && para_open {
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, false, false, false)
+                }
+            } else if word == "line" {
+                if html_mode {
+                    if !para_open {
+                        out.push_str("<p>")
+                        para_open = true
+                    }
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                    out.push_str("<br/>")
+                } else {
+                    out.push_byte(0x0A)
+                }
+            } else if word == "tab" {
+                if html_mode {
+                    if !para_open {
+                        out.push_str("<p>")
+                        para_open = true
+                    }
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                    out.push_byte(0x09)
+                } else {
+                    out.push_byte(0x09)
+                }
+            } else if word == "b" {
+                cur.bold = !has_param || param != 0
+                if html_mode && para_open {
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                }
+            } else if word == "i" {
+                cur.italic = !has_param || param != 0
+                if html_mode && para_open {
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                }
+            } else if word == "ul" {
+                cur.underline = !has_param || param != 0
+                if html_mode && para_open {
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                }
+            } else if word == "ulnone" {
+                cur.underline = false
+                if html_mode && para_open {
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                }
+            } else if word == "plain" {
+                cur.bold = false
+                cur.italic = false
+                cur.underline = false
+                if html_mode && para_open {
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, false, false, false)
+                }
+            } else if word == "emdash" || word == "endash" || word == "bullet" || word == "lquote" || word == "rquote" || word == "ldblquote" || word == "rdblquote" {
+                let cp: u32 = match word {
+                    "emdash" => 0x2014,
+                    "endash" => 0x2013,
+                    "bullet" => 0x2022,
+                    "lquote" => 0x2018,
+                    "rquote" => 0x2019,
+                    "ldblquote" => 0x201C,
+                    "rdblquote" => 0x201D,
+                    _ => 0x20,
+                }
+                if html_mode {
+                    if !para_open {
+                        out.push_str("<p>")
+                        para_open = true
+                    }
+                    sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                }
+                legacy_fmt.common.push_unicode_scalar(mut out, cp)
+            }
+            continue
+        }
+
+        // Ignore raw CR/LF in RTF stream
+        if b == 0x0A || b == 0x0D {
+            i = i + 1
+            continue
+        }
+
+        just_opened_group = false
+        if pending_skip_chars > 0 {
+            pending_skip_chars = pending_skip_chars - 1
+            i = i + 1
+            continue
+        }
+
+        if !cur.skip {
+            if html_mode {
+                if !para_open {
+                    out.push_str("<p>")
+                    para_open = true
+                }
+                sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, cur.bold, cur.italic, cur.underline)
+                match b {
+                    0x26 => out.push_str("&amp;"),
+                    0x3C => out.push_str("&lt;"),
+                    0x3E => out.push_str("&gt;"),
+                    0x22 => out.push_str("&quot;"),
+                    0x27 => out.push_str("&#39;"),
+                    _ => out.push_byte(b),
+                }
+            } else {
+                out.push_byte(b)
+            }
+        }
+        legacy_fmt.common.check_output_len(out.len())?
+        i = i + 1
+    }
+
+    if html_mode {
+        sync_html_style(mut out, mut em_bold, mut em_italic, mut em_underline, false, false, false)
+        if para_open {
+            out.push_str("</p>")
+        }
+    }
+
+    legacy_fmt.common.check_output_len(out.len())?
+    legacy_fmt.common.bytes_to_str(move out)?
+}
+
+/// Converts RTF input into plain UTF-8 text.
+pub fn to_text(rtf: str) -> str fails { legacy_fmt.common.FormatError } {
+    convert_rtf(rtf, false)?
+}
+
+/// Converts RTF input into safe, escaped, tag-balanced HTML (`<p>`, `<br/>`, `<strong>`, `<em>`, `<u>`).
+pub fn to_html(rtf: str) -> str fails { legacy_fmt.common.FormatError } {
+    convert_rtf(rtf, true)?
+}

@@ -1,0 +1,157 @@
+/// Unit tests for dBASE III/IV/V binary DBF parsing, CP1252, deleted flags, CSV BOM, and JSON export.
+namespace legacy_fmt.dbf_tests;
+
+priv fn push_field_desc(mut out: std.bytes.Bytes, name: str, ftype: u8, length: u8, dec: u8) {
+    let i: u64 = 0
+    while i < 11 {
+        if i < name.len() {
+            out.push_byte(std.text.byte(name, i))
+        } else {
+            out.push_byte(0)
+        }
+        i = i + 1
+    }
+    out.push_byte(ftype)
+    out.push_u32_le(0)
+    out.push_byte(length)
+    out.push_byte(dec)
+    let z: u64 = 0
+    while z < 14 {
+        out.push_byte(0)
+        z = z + 1
+    }
+}
+
+priv fn push_padded(mut out: std.bytes.Bytes, s: str, width: u64) {
+    let i: u64 = 0
+    while i < width {
+        if i < s.len() {
+            out.push_byte(std.text.byte(s, i))
+        } else {
+            out.push_byte(0x20)
+        }
+        i = i + 1
+    }
+}
+
+priv fn sample_dbf_bytes() -> Vec<u8> {
+    // 6 fields: NAME(C,10), COUNT(N,5,0), PRICE(F,6,2), BORN(D,8), ACTIVE(L,1), NOTE(M,10)
+    // header_len = 32 + 6*32 + 1 = 225
+    // record_len = 1 + 10 + 5 + 6 + 8 + 1 + 10 = 41
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x03) // dBASE III
+    out.push_byte(126)  // 2026
+    out.push_byte(12)
+    out.push_byte(26)
+    out.push_u32_le(2)  // 2 records
+    out.push_u16_le(225)
+    out.push_u16_le(41)
+    let z: u64 = 0
+    while z < 20 {
+        out.push_byte(0)
+        z = z + 1
+    }
+    push_field_desc(mut out, "NAME", 0x43, 10, 0)
+    push_field_desc(mut out, "COUNT", 0x4E, 5, 0)
+    push_field_desc(mut out, "PRICE", 0x46, 6, 2)
+    push_field_desc(mut out, "BORN", 0x44, 8, 0)
+    push_field_desc(mut out, "ACTIVE", 0x4C, 1, 0)
+    push_field_desc(mut out, "NOTE", 0x4D, 10, 0)
+    out.push_byte(0x0D) // header terminator
+
+    // Record 1 (active): CP1252 "Café, €1" (0xE9 = é, 0x80 = €)
+    out.push_byte(0x20)
+    out.push_str("Caf")
+    out.push_byte(0xE9)
+    out.push_str(", ")
+    out.push_byte(0x80)
+    out.push_str("1  ")
+    push_padded(mut out, "   42", 5)
+    push_padded(mut out, " 12.50", 6)
+    push_padded(mut out, "20260405", 8)
+    out.push_byte(0x59) // 'Y' -> true
+    push_padded(mut out, "memo1", 10)
+
+    // Record 2 (deleted): flag 0x2A
+    out.push_byte(0x2A)
+    push_padded(mut out, "Old", 10)
+    push_padded(mut out, "    7", 5)
+    push_padded(mut out, "  3.25", 6)
+    push_padded(mut out, "19991231", 8)
+    out.push_byte(0x46) // 'F' -> false
+    push_padded(mut out, "", 10)
+
+    out.into_vec()
+}
+
+test "dbf parse fields cp1252 date bool and deleted filter" {
+    let raw = sample_dbf_bytes()
+    let csv = legacy_fmt.dbf.dbf_to_csv(raw.view_of(), false)?
+    assert std.text.byte(csv, 0) == 0xEF
+    assert std.text.byte(csv, 1) == 0xBB
+    assert std.text.byte(csv, 2) == 0xBF
+    assert std.text.contains(csv, "NAME,COUNT,PRICE,BORN,ACTIVE,NOTE\r\n")
+    assert std.text.contains(csv, "\"Café, €1\",42,12.5,2026-04-05,true,memo1\r\n")
+    assert !std.text.contains(csv, "Old")
+    assert !std.text.contains(csv, "_deleted")
+}
+
+test "dbf csv include deleted" {
+    let raw = sample_dbf_bytes()
+    let csv = legacy_fmt.dbf.dbf_to_csv(raw.view_of(), true)?
+    assert std.text.contains(csv, "_deleted\r\n")
+    assert std.text.contains(csv, "Old,7,3.25,1999-12-31,false,,true\r\n")
+}
+
+test "dbf json typed values and null" {
+    let raw = sample_dbf_bytes()
+    let json = legacy_fmt.dbf.dbf_to_json(raw.view_of(), true)?
+    assert std.text.contains(json, "\"NAME\":\"Café, €1\"")
+    assert std.text.contains(json, "\"COUNT\":42")
+    assert std.text.contains(json, "\"PRICE\":12.5")
+    assert std.text.contains(json, "\"BORN\":\"2026-04-05\"")
+    assert std.text.contains(json, "\"ACTIVE\":true")
+    assert std.text.contains(json, "\"NOTE\":\"memo1\"")
+    assert std.text.contains(json, "\"_deleted\":false")
+    assert std.text.contains(json, "\"NOTE\":null")
+    assert std.text.contains(json, "\"ACTIVE\":false")
+    assert std.text.contains(json, "\"_deleted\":true")
+}
+
+test "dbf rejects truncated file" {
+    let short_buf: Vec<u8> = Vec.new()
+    short_buf.push(0x03)
+    short_buf.push(126)
+    let failed = false
+    try {
+        let _ = legacy_fmt.dbf.parse_dbf(short_buf.view_of())?
+    } catch {
+        legacy_fmt.common.FormatError { .. } => failed = true,
+    }
+    assert failed
+}
+
+test "dbf rejects declared records beyond file length" {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x03)
+    out.push_byte(126)
+    out.push_byte(1)
+    out.push_byte(1)
+    out.push_u32_le(100) // claims 100 records
+    out.push_u16_le(65)
+    out.push_u16_le(11)
+    let z: u64 = 0
+    while z < 20 {
+        out.push_byte(0)
+        z = z + 1
+    }
+    push_field_desc(mut out, "A", 0x43, 10, 0)
+    out.push_byte(0x0D)
+    let failed = false
+    try {
+        let _ = legacy_fmt.dbf.parse_dbf(out.view_of())?
+    } catch {
+        legacy_fmt.common.FormatError { .. } => failed = true,
+    }
+    assert failed
+}

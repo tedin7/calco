@@ -1,0 +1,70 @@
+/// Unit tests for RTF destination skipping, Unicode/CP1252 escapes, HTML safety, and nesting bounds.
+namespace legacy_fmt.rtf_tests;
+
+test "rtf skips all metadata and ignorable destination groups" {
+    let rtf = "{\\rtf1\\ansi{\\fonttbl{\\f0 Arial;}}{\\colortbl;\\red0\\green0\\blue0;}{\\stylesheet{Normal;}}{\\info{\\title Secret}}{\\pict 010203}{\\*\\generator FakeGen;}Visible text}"
+    let txt = legacy_fmt.rtf.to_text(rtf)?
+    assert txt == "Visible text"
+    assert !std.text.contains(txt, "Arial")
+    assert !std.text.contains(txt, "Secret")
+    assert !std.text.contains(txt, "FakeGen")
+    assert !std.text.contains(txt, "010203")
+}
+
+test "rtf cp1252 hex escapes and euro sign" {
+    let rtf = "{\\rtf1 caf\\'e9 \\'e0 \\'e8 \\'f2 \\'f9 \\'e7 \\'fc \\'df \\'80}"
+    let txt = legacy_fmt.rtf.to_text(rtf)?
+    assert txt == "café à è ò ù ç ü ß €"
+}
+
+test "rtf unicode positive negative and uc fallback skip" {
+    // \u8364? -> € (skips '?'), \u-10179\u-8674 -> skip 1 fallback each using \uc2
+    // Simpler: \uc1\u233? (é) and \u-256? (65536-256 = 65280 = U+FF00) and \uc2\u9731??X -> ☃X
+    let rtf = "{\\rtf1 \\uc1\\u233? \\u-256? \\uc2\\u9731??X}"
+    let txt = legacy_fmt.rtf.to_text(rtf)?
+    assert std.text.contains(txt, "é")
+    assert std.text.contains(txt, "☃X")
+    assert !std.text.contains(txt, "?")
+}
+
+test "rtf formatting balanced html tags and par line tab" {
+    let rtf = "{\\rtf1 \\b Bold {\\i BoldItalic} StillBold\\b0\\line \\ul Under\\ulnone\\par Next\\tab Item}"
+    let html = legacy_fmt.rtf.to_html(rtf)?
+    assert std.text.contains(html, "<p><strong>Bold <em>BoldItalic</em> StillBold</strong><br/><u>Under</u></p>\n<p>Next\tItem</p>")
+}
+
+test "rtf xss html escaping" {
+    let rtf = "{\\rtf1 <script>alert(\"x\" & 'y')</script>}"
+    let html = legacy_fmt.rtf.to_html(rtf)?
+    assert !std.text.contains(html, "<script>")
+    assert std.text.contains(html, "&lt;script&gt;alert(&quot;x&quot; &amp; &#39;y&#39;)&lt;/script&gt;")
+}
+
+test "rtf special control symbols" {
+    let rtf = "{\\rtf1 A\\emdash B\\endash C\\bullet D\\ldblquote hi\\rdblquote \\{ok\\} \\\\}"
+    let txt = legacy_fmt.rtf.to_text(rtf)?
+    assert txt == "A—B–C•D“hi”{ok} \\"
+}
+
+test "rtf rejects excessive nesting depth" {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 300 {
+        out.push_byte(0x7B)
+        i = i + 1
+    }
+    out.push_str("deep")
+    let j: u64 = 0
+    while j < 300 {
+        out.push_byte(0x7D)
+        j = j + 1
+    }
+    let deep = out.into_str()?
+    let failed = false
+    try {
+        let _ = legacy_fmt.rtf.to_text(deep)?
+    } catch {
+        legacy_fmt.common.FormatError { .. } => failed = true,
+    }
+    assert failed
+}

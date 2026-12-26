@@ -1,0 +1,399 @@
+/// Shared error types, bounds, binary readers, Windows-1252 decoding, escaping, and numeric formatting.
+namespace legacy_fmt.common;
+
+/// Maximum accepted raw input size (64 MiB).
+pub const MAX_INPUT_BYTES: u64 = 67108864;
+
+/// Maximum generated output size (64 MiB).
+pub const MAX_OUTPUT_BYTES: u64 = 67108864;
+
+/// Error returned when parsing or encoding a legacy/technical format fails.
+pub struct FormatError {
+    message: str,
+    offset: u64,
+}
+
+/// Constructs a `FormatError` with a message and byte/character offset.
+pub fn err(message: str, offset: u64) -> FormatError {
+    FormatError { message: message.clone(), offset: offset }
+}
+
+/// Formats a `FormatError` into a human-readable string.
+pub fn format_error(e: FormatError) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(e.message)
+    out.push_str(" (at offset ")
+    out.push_u64(e.offset)
+    out.push_str(")")
+    try { out.into_str()? } catch { std.Malformed { .. } => "format error" }
+}
+
+/// Checks that an input byte slice does not exceed `MAX_INPUT_BYTES`.
+pub fn check_input_len(len: u64) fails { FormatError } {
+    if len > MAX_INPUT_BYTES {
+        fail err("input exceeds maximum allowed size", len)
+    }
+}
+
+/// Checks that an output byte buffer does not exceed `MAX_OUTPUT_BYTES`.
+pub fn check_output_len(len: u64) fails { FormatError } {
+    if len > MAX_OUTPUT_BYTES {
+        fail err("output exceeds maximum allowed size", len)
+    }
+}
+
+/// Reads an unsigned 16-bit little-endian integer at `offset`.
+pub fn read_u16_le(data: [u8], offset: u64) -> u16 fails { FormatError } {
+    if offset > data.len() || data.len() - offset < 2 {
+        fail err("unexpected end of input reading u16", offset)
+    }
+    let b0 = data[offset].to_u16()
+    let b1 = data[offset + 1].to_u16()
+    b0 | (b1 << 8)
+}
+
+/// Reads an unsigned 32-bit little-endian integer at `offset`.
+pub fn read_u32_le(data: [u8], offset: u64) -> u32 fails { FormatError } {
+    if offset > data.len() || data.len() - offset < 4 {
+        fail err("unexpected end of input reading u32", offset)
+    }
+    let b0 = data[offset].to_u32()
+    let b1 = data[offset + 1].to_u32()
+    let b2 = data[offset + 2].to_u32()
+    let b3 = data[offset + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Reads an IEEE 754 32-bit little-endian float at `offset`.
+pub fn read_f32_le(data: [u8], offset: u64) -> f32 fails { FormatError } {
+    let bits = read_u32_le(data, offset)?
+    std.f32.from_bits(bits)
+}
+
+/// Reads an IEEE 754 64-bit little-endian float at `offset`.
+pub fn read_f64_le(data: [u8], offset: u64) -> f64 fails { FormatError } {
+    if offset > data.len() || data.len() - offset < 8 {
+        fail err("unexpected end of input reading f64", offset)
+    }
+    let lo = read_u32_le(data, offset)?.to_u64()
+    let hi = read_u32_le(data, offset + 4)?.to_u64()
+    std.f64.from_bits(lo | (hi << 32))
+}
+
+/// Appends an IEEE 754 32-bit little-endian float to `out`.
+pub fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+    let bits = std.f32.to_bits(v)
+    out.push_u32_le(bits)
+}
+
+/// Decodes a single Windows-1252 byte to its Unicode scalar value (WHATWG table).
+pub fn cp1252_byte_to_scalar(b: u8) -> u32 {
+    if b < 0x80 || b >= 0xA0 {
+        return b.to_u32()
+    }
+    match b {
+        0x80 => 0x20AC,
+        0x82 => 0x201A,
+        0x83 => 0x0192,
+        0x84 => 0x201E,
+        0x85 => 0x2026,
+        0x86 => 0x2020,
+        0x87 => 0x2021,
+        0x88 => 0x02C6,
+        0x89 => 0x2030,
+        0x8A => 0x0160,
+        0x8B => 0x2039,
+        0x8C => 0x0152,
+        0x8E => 0x017D,
+        0x91 => 0x2018,
+        0x92 => 0x2019,
+        0x93 => 0x201C,
+        0x94 => 0x201D,
+        0x95 => 0x2022,
+        0x96 => 0x2013,
+        0x97 => 0x2014,
+        0x98 => 0x02DC,
+        0x99 => 0x2122,
+        0x9A => 0x0161,
+        0x9B => 0x203A,
+        0x9C => 0x0153,
+        0x9E => 0x017E,
+        0x9F => 0x0178,
+        _ => b.to_u32(),
+    }
+}
+
+/// Decodes a Windows-1252 byte slice into an owned UTF-8 `str`.
+pub fn cp1252_to_utf8(bytes: [u8]) -> str {
+    std.text.from_windows_1252(bytes)
+}
+
+/// Appends a single Unicode scalar value as UTF-8 bytes to `out` (replaces invalid surrogates with U+FFFD).
+pub fn push_unicode_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp >= 0x110000 || (cp >= 0xD800 && cp <= 0xDFFF) {
+        let _ = out.push_scalar(0xFFFD)
+    } else {
+        let _ = out.push_scalar(cp)
+    }
+}
+
+/// Appends `s` to `out` with XML/HTML special characters escaped.
+pub fn push_xml_escaped(mut out: std.bytes.Bytes, s: str) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        match b {
+            0x26 => out.push_str("&amp;"),
+            0x3C => out.push_str("&lt;"),
+            0x3E => out.push_str("&gt;"),
+            0x22 => out.push_str("&quot;"),
+            0x27 => out.push_str("&#39;"),
+            _ => out.push_byte(b),
+        }
+        i = i + 1
+    }
+}
+
+/// Escapes `s` for safe inclusion in XML/HTML text or quoted attributes.
+pub fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_xml_escaped(mut out, s)
+    out.into_str_lossy()
+}
+
+/// Appends `s` to `out` as a properly quoted and escaped JSON string literal.
+pub fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte(0x22)
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = std.text.byte(s, i)
+        match b {
+            0x22 => out.push_str("\\\""),
+            0x5C => out.push_str("\\\\"),
+            0x08 => out.push_str("\\b"),
+            0x0C => out.push_str("\\f"),
+            0x0A => out.push_str("\\n"),
+            0x0D => out.push_str("\\r"),
+            0x09 => out.push_str("\\t"),
+            _ => {
+                if b < 0x20 {
+                    out.push_str("\\u")
+                    out.push_hex(b.to_u64(), 4, std.enc.Case.Lower)
+                } else {
+                    out.push_byte(b)
+                }
+            },
+        }
+        i = i + 1
+    }
+    out.push_byte(0x22)
+}
+
+/// Encodes `s` as a quoted and escaped JSON string literal.
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    push_json_string(mut out, s)
+    try { out.into_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+/// Formats a finite `f64` as clean decimal text without scientific notation.
+/// Normalizes `-0.0`, NaN, and infinities to `"0"`.
+pub fn format_f64_prec(v: f64, decimals: u8) -> str {
+    if !std.f64.is_finite(v) {
+        return "0"
+    }
+    let clean = if std.f64.abs(v) < 0.000000000001 { 0.0 } else { v }
+    let s = ""
+    let d: u8 = if decimals > 12 { 12 } else { decimals }
+    std.text.push_f64_trimmed(mut s, clean, d)
+    if s == "-0" || s.len() == 0 {
+        return "0"
+    }
+    s
+}
+
+/// Formats a finite `f64` with up to 6 fractional digits, no scientific notation.
+pub fn format_f64(v: f64) -> str {
+    format_f64_prec(v, 6)
+}
+
+/// Appends a clean decimal `f64` (up to 6 decimals, no scientific notation) to `out`.
+pub fn push_f64(mut out: std.bytes.Bytes, v: f64) {
+    out.push_str(format_f64(v))
+}
+
+/// Appends a clean decimal `f64` with explicit decimal cap to `out`.
+pub fn push_f64_prec(mut out: std.bytes.Bytes, v: f64, decimals: u8) {
+    out.push_str(format_f64_prec(v, decimals))
+}
+
+/// Appends a raw slice of bytes from a `str` (`from..to`) to `out`.
+pub fn push_str_slice(mut out: std.bytes.Bytes, s: str, from: u64, to: u64) {
+    let n = s.len()
+    let end = if to > n { n } else { to }
+    let start = if from > end { end } else { from }
+    if end > start {
+        out.push_str_range(s, start, end - start)
+    }
+}
+
+/// Extracts a UTF-8 `str` slice from byte range `from..to` of `s`.
+pub fn slice_str(s: str, from: u64, to: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    push_str_slice(mut out, s, from, to)
+    out.into_str_lossy()
+}
+
+/// Returns true if `b` is ASCII whitespace (` `, `\t`, `\r`, `\n`, `\x0B`, `\x0C`).
+pub fn is_ascii_ws(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0D || b == 0x0A || b == 0x0B || b == 0x0C
+}
+
+/// Trims leading and trailing ASCII whitespace from `s`.
+pub fn trim_ascii(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n && is_ascii_ws(std.text.byte(s, start)) {
+        start = start + 1
+    }
+    let end = n
+    while end > start && is_ascii_ws(std.text.byte(s, end - 1)) {
+        end = end - 1
+    }
+    slice_str(s, start, end)
+}
+
+/// Case-insensitive ASCII equality check.
+pub fn eq_ascii_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+/// Parses an ASCII decimal integer with surrounding whitespace allowed.
+pub fn parse_i64_trimmed(s: str) -> i64 fails { FormatError } {
+    let t = trim_ascii(s)
+    if t.len() == 0 {
+        fail err("expected integer, got empty string", 0)
+    }
+    try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } => fail err("invalid integer", 0),
+        std.Overflow { .. } => fail err("integer overflow", 0),
+    }
+}
+
+/// Parses an ASCII floating-point number with surrounding whitespace allowed.
+pub fn parse_f64_trimmed(s: str) -> f64 fails { FormatError } {
+    let t = trim_ascii(s)
+    if t.len() == 0 {
+        fail err("expected float, got empty string", 0)
+    }
+    let v = try {
+        std.num.parse_f64(t)?
+    } catch {
+        std.Malformed { .. } => fail err("invalid floating-point number", 0),
+    }
+    if !std.f64.is_finite(v) {
+        fail err("non-finite floating-point number", 0)
+    }
+    v
+}
+
+/// Converts a single ASCII hex digit byte to `0..15`, or `-1` if invalid.
+pub fn hex_nibble(b: u8) -> i32 {
+    if b >= 0x30 && b <= 0x39 {
+        return (b - 0x30).to_i32()
+    }
+    if b >= 0x41 && b <= 0x46 {
+        return (b - 0x41 + 10).to_i32()
+    }
+    if b >= 0x61 && b <= 0x66 {
+        return (b - 0x61 + 10).to_i32()
+    }
+    -1
+}
+
+/// Converts a `std.bytes.Bytes` buffer to an owned UTF-8 `str`.
+pub fn bytes_to_str(move out: std.bytes.Bytes) -> str fails { FormatError } {
+    try {
+        out.into_str()?
+    } catch {
+        std.Malformed { at } => fail err("invalid UTF-8 in output", at),
+    }
+}
+
+@overflow(wrap)
+priv fn fnv_mix(h: u64, x: u64) -> u64 {
+    (h ^ x) * 0x100000001B3
+}
+
+priv fn pack_sip_key(h0: u64, h1: u64) -> std.crypto.SipKey {
+    let key: [u8; 16] = [
+        (h0 & 0xFF).to_u8(),
+        ((h0 >> 8) & 0xFF).to_u8(),
+        ((h0 >> 16) & 0xFF).to_u8(),
+        ((h0 >> 24) & 0xFF).to_u8(),
+        ((h0 >> 32) & 0xFF).to_u8(),
+        ((h0 >> 40) & 0xFF).to_u8(),
+        ((h0 >> 48) & 0xFF).to_u8(),
+        ((h0 >> 56) & 0xFF).to_u8(),
+        (h1 & 0xFF).to_u8(),
+        ((h1 >> 8) & 0xFF).to_u8(),
+        ((h1 >> 16) & 0xFF).to_u8(),
+        ((h1 >> 24) & 0xFF).to_u8(),
+        ((h1 >> 32) & 0xFF).to_u8(),
+        ((h1 >> 40) & 0xFF).to_u8(),
+        ((h1 >> 48) & 0xFF).to_u8(),
+        ((h1 >> 56) & 0xFF).to_u8(),
+    ]
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// Derives a deterministic 128-bit SipHash key from a domain tag and input byte sample.
+/// Keeps the pure library `caps: []` while seeding `std.SecureMap` per input.
+@overflow(wrap)
+pub fn derive_sip_key(domain: str, len: u64, sample: [u8]) -> std.crypto.SipKey {
+    let h0: u64 = 0x736F6D6570736575 ^ len
+    let h1: u64 = 0x646F72616E646F6D ^ (len * 0x9E3779B97F4A7C15)
+    let i: u64 = 0
+    while i < domain.len() {
+        let b = std.text.byte(domain, i).to_u64()
+        h0 = fnv_mix(h0, b)
+        h1 = fnv_mix(h1, b + i)
+        i = i + 1
+    }
+    let step: u64 = if sample.len() > 256 { sample.len() / 256 } else { 1 }
+    let j: u64 = 0
+    while j < sample.len() {
+        let b = sample[j].to_u64()
+        h0 = fnv_mix(h0, b)
+        h1 = fnv_mix(h1, (b << 5) ^ j)
+        j = j + step
+    }
+    pack_sip_key(h0, h1)
+}
+
+/// Derives a deterministic SipHash key for string inputs.
+@overflow(wrap)
+pub fn derive_sip_key_str(domain: str, text: str) -> std.crypto.SipKey {
+    let h0: u64 = 0x736F6D6570736575 ^ text.len()
+    let h1: u64 = 0x646F72616E646F6D ^ (text.len() * 0x9E3779B97F4A7C15)
+    let i: u64 = 0
+    while i < domain.len() {
+        let b = std.text.byte(domain, i).to_u64()
+        h0 = fnv_mix(h0, b)
+        h1 = fnv_mix(h1, b + i)
+        i = i + 1
+    }
+    let step: u64 = if text.len() > 256 { text.len() / 256 } else { 1 }
+    let j: u64 = 0
+    while j < text.len() {
+        let b = std.text.byte(text, j).to_u64()
+        h0 = fnv_mix(h0, b)
+        h1 = fnv_mix(h1, (b << 5) ^ j)
+        j = j + step
+    }
+    pack_sip_key(h0, h1)
+}
