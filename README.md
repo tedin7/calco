@@ -12,6 +12,12 @@ Pure-Blood technical and legacy format toolkit for **DXF**, **STL**, **OBJ**, **
 
 > Independent community project, not part of Blood.
 
+## Installation
+
+```sh
+blood pkg add github:tedin7/blood-legacy-fmt@v0.1.0
+```
+
 ## Formats & Modules
 
 | Module | Namespace | Capabilities |
