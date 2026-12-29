@@ -1,6 +1,6 @@
-# blood-legacy-fmt
+# calco
 
-[![BloodPkg](https://bloodpkg.org/badge/tedin7/blood-legacy-fmt.svg)](https://bloodpkg.org/pkg/tedin7/blood-legacy-fmt/)
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/calco.svg)](https://bloodpkg.org/pkg/tedin7/calco/)
 
 Pure-Blood technical and legacy format toolkit for **DXF**, **STL**, **OBJ**, **DBF**, and **RTF**.
 
@@ -15,7 +15,7 @@ Pure-Blood technical and legacy format toolkit for **DXF**, **STL**, **OBJ**, **
 ## Installation
 
 ```sh
-blood pkg add github:tedin7/blood-legacy-fmt@v0.1.0
+blood pkg add github:tedin7/calco@v0.1.0
 ```
 
 ## Formats & Modules
