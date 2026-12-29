@@ -1,5 +1,7 @@
 # blood-legacy-fmt
 
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/blood-legacy-fmt.svg)](https://bloodpkg.org/pkg/tedin7/blood-legacy-fmt/)
+
 Pure-Blood technical and legacy format toolkit for **DXF**, **STL**, **OBJ**, **DBF**, and **RTF**.
 
 - **Zero capabilities** (`caps: []`) in the core `legacy_fmt` package.
