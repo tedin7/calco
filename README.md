@@ -1,9 +1,22 @@
-# calco
+<p align="center">
+  <a href="https://tedin7.github.io/calco/">
+    <img src="site/headline.png" alt="calco — CAD Blueprint &amp; Legacy Format Converter" width="838">
+  </a>
+</p>
 
-[![CI](https://github.com/tedin7/calco/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/calco/actions/workflows/ci.yml)
-[![BloodPkg](https://bloodpkg.org/badge/tedin7/calco.svg)](https://bloodpkg.org/pkg/tedin7/calco/)
+<p align="center">
+  <a href="https://github.com/tedin7/calco/actions/workflows/ci.yml"><img src="https://github.com/tedin7/calco/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://bloodpkg.org/pkg/tedin7/calco/"><img src="https://bloodpkg.org/badge/tedin7/calco.svg" alt="BloodPkg"></a>
+</p>
 
-[Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
+<p align="center">
+  <a href="https://tedin7.github.io/calco/"><strong>Live DXF Previewer</strong></a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="JOIN.md">Join with an agent</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="llms.txt">llms.txt</a>
+</p>
 
 Pure-Blood technical and legacy format toolkit for **DXF**, **STL**, **OBJ**, **DBF**, and **RTF**.
 
@@ -15,11 +28,27 @@ Pure-Blood technical and legacy format toolkit for **DXF**, **STL**, **OBJ**, **
 
 > Independent community project, not part of Blood.
 
-## Installation
+## Install
 
 ```sh
 blood pkg add github:tedin7/calco@v0.1.0
 ```
+
+Agent skill:
+
+```sh
+npx skills add tedin7/calco
+```
+
+## You need | You write
+
+| You need | You write |
+| --- | --- |
+| ASCII DXF → SVG (Y-flip, padded viewBox) | `legacy_fmt.dxf_to_svg(dxf_text)?` |
+| DXF layer counts & bounding box JSON | `legacy_fmt.dxf_stats_json(dxf_text)?` |
+| STL metrics or lossless STL ↔ OBJ | `legacy_fmt.mesh_inspect_json(stl)?` / `stl_to_obj(stl)?` / `obj_to_stl(obj)?` |
+| dBASE III/IV/V DBF → RFC 4180 CSV / JSON | `legacy_fmt.dbf_to_csv(dbf, false)?` / `dbf_to_json(dbf, true)?` |
+| RTF → plain text or escaped HTML | `legacy_fmt.rtf_to_text(rtf)?` / `rtf_to_html(rtf)?` |
 
 ## Formats & Modules
 
@@ -93,6 +122,14 @@ Return values for conversion functions:
 - `-2`: parse/encoding error or limit exceeded
 - `-3`: output buffer too small
 - `-4`: output length exceeds `i32` max
+
+## Help build it
+
+```text
+Clone https://github.com/tedin7/calco and read JOIN.md, AGENTS.md, and docs/ROADMAP.md.
+Pick an open issue on GitHub, keep src/ caps: [] and zero unsafe,
+verify with blood check && blood test --release && blood lint, and open a PR.
+```
 
 ## Tests & Checks
 

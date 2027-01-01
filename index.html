@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>calco — CAD Blueprint &amp; Legacy Format Converter (DXF, STL, OBJ, DBF, RTF)</title>
+  <meta name="description" content="Pure-Blood technical and legacy format toolkit for DXF, binary/ASCII STL, Wavefront OBJ, dBASE DBF, and RTF with 64 MiB safety bounds.">
+  <meta property="og:title" content="calco — CAD Blueprint &amp; Legacy Format Converter">
+  <meta property="og:description" content="Parse and convert DXF, STL, OBJ, DBF, and RTF in pure Blood (caps: [], 64 MiB hard cap, WASM cdylib).">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://tedin7.github.io/calco/">
+  <meta property="og:image" content="https://tedin7.github.io/calco/site/share.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="calco — Pure-Blood DXF, STL, OBJ, DBF &amp; RTF Toolkit">
+  <meta name="twitter:description" content="Zero unsafe, 64 MiB bounded parsers, keyed SecureMap, and standalone WASM exports.">
+  <meta name="twitter:image" content="https://tedin7.github.io/calco/site/share.png">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%230f2342'/%3E%3Cpath d='M6 25 V7 H18 V15 H26 V25 Z' fill='none' stroke='%23e0f2fe' stroke-width='2.5'/%3E%3Ccircle cx='12' cy='14' r='3' fill='none' stroke='%23facc15' stroke-width='2'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #0f2342;
+      --panel: #0a1930;
+      --ink: #e0f2fe;
+      --cyan: #7dd3fc;
+      --yel: #facc15;
+      --grid: #1c3a66;
+      --muted: #bae6fd;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; color: var(--ink); font-family: var(--sans); font-size: 16px; line-height: 1.55;
+      background-color: var(--bg);
+      background-image: linear-gradient(var(--grid) 1px, transparent 1px), linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+      background-size: 28px 28px;
+      font-variant-numeric: tabular-nums;
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 20px 20px 64px; }
+    .bp-border { border: 2px solid var(--cyan); padding: 24px; background: rgba(10, 25, 48, 0.72); }
+    header {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px;
+      border-bottom: 1px solid var(--cyan); padding-bottom: 14px; margin-bottom: 24px; font-family: var(--mono); font-size: 12.5px;
+    }
+    header a { color: var(--yel); text-decoration: none; margin-left: 16px; font-weight: 700; }
+    header a:hover { text-decoration: underline; }
+    .hero-grid { display: grid; grid-template-columns: 1fr 1.25fr; gap: 24px; align-items: center; }
+    .cap-badge {
+      display: inline-block; background: var(--yel); color: var(--panel); font-family: var(--mono);
+      font-size: 12px; font-weight: 800; padding: 4px 10px; letter-spacing: 0.04em;
+    }
+    h1 { font-size: clamp(2.9rem, 6vw, 4.5rem); margin: 12px 0 10px; line-height: 1.0; letter-spacing: -0.03em; color: var(--ink); }
+    .lead { color: var(--muted); font-size: 1.05rem; margin: 0 0 18px; }
+    .cmd {
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      background: var(--panel); border: 1px solid var(--cyan); padding: 9px 12px;
+      font-family: var(--mono); font-size: 13px; overflow-x: auto; margin-bottom: 10px;
+    }
+    .cmd code { white-space: nowrap; color: var(--ink); }
+    button {
+      font-family: var(--mono); font-size: 12px; font-weight: 800; cursor: pointer;
+      padding: 7px 12px; background: var(--yel); color: var(--panel); border: 1px solid var(--yel);
+    }
+    button:hover { background: var(--ink); border-color: var(--ink); }
+    button.ghost { background: transparent; color: var(--cyan); border: 1px solid var(--cyan); }
+    button.ghost:hover { background: var(--grid); color: var(--ink); }
+    button.ghost.active { background: var(--yel); color: var(--panel); border-color: var(--yel); }
+    .vid-box { border: 2px solid var(--ink); padding: 8px; background: var(--panel); }
+    .vid-box video { width: 100%; height: auto; display: block; }
+    .vid-bar { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-family: var(--mono); font-size: 12px; color: var(--cyan); }
+    section { margin-top: 40px; }
+    h2 {
+      font-family: var(--mono); font-size: 1.25rem; color: var(--yel); text-transform: uppercase;
+      letter-spacing: 0.06em; border-bottom: 1px solid var(--cyan); padding-bottom: 8px; margin: 0 0 16px;
+    }
+    .dxf-widget { display: grid; grid-template-columns: 1fr 1.15fr; gap: 18px; background: var(--panel); border: 2px solid var(--cyan); padding: 18px; }
+    textarea {
+      width: 100%; height: 280px; background: #071324; color: var(--ink); border: 1px solid var(--cyan);
+      font-family: var(--mono); font-size: 12.5px; line-height: 1.45; padding: 10px; resize: vertical;
+    }
+    .svg-stage {
+      background: #071324; border: 1px solid var(--ink); min-height: 280px; padding: 12px;
+      display: flex; flex-direction: column; justify-content: space-between;
+    }
+    .svg-stage svg { width: 100%; height: 230px; display: block; }
+    .stage-meta { font-family: var(--mono); font-size: 12px; color: var(--yel); border-top: 1px solid var(--grid); padding-top: 8px; margin-top: 8px; }
+    .preset-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--cyan); }
+    th, td { text-align: left; padding: 11px 13px; border-bottom: 1px solid var(--grid); font-size: 14.5px; vertical-align: top; }
+    th { background: #142f57; color: var(--yel); font-family: var(--mono); font-size: 12px; text-transform: uppercase; }
+    td code { font-family: var(--mono); font-size: 13px; color: var(--yel); }
+    .issues { display: grid; gap: 10px; }
+    .issue {
+      background: var(--panel); border: 1px solid var(--grid); padding: 13px 15px;
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px;
+    }
+    .issue a { font-weight: 700; color: var(--ink); text-decoration: none; }
+    .issue a:hover { color: var(--yel); text-decoration: underline; }
+    .issue-sub { font-family: var(--mono); font-size: 12px; color: var(--cyan); margin-top: 3px; }
+    footer {
+      margin-top: 44px; padding-top: 16px; border-top: 1px solid var(--cyan);
+      font-family: var(--mono); font-size: 12.5px; color: var(--muted);
+      display: flex; flex-wrap: wrap; justify-content: space-between; gap: 10px;
+    }
+    footer a { color: var(--yel); }
+    @media (max-width: 820px) {
+      .hero-grid, .dxf-widget { grid-template-columns: 1fr; }
+      .bp-border { padding: 16px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="bp-border">
+      <header>
+        <span><strong>CALCO</strong> // DWG-NO. 01 · legacy_fmt · caps: []</span>
+        <nav>
+          <a href="#preview">DXF→SVG</a>
+          <a href="#api">API</a>
+          <a href="#agent">Agent</a>
+          <a href="https://github.com/tedin7/calco">GitHub</a>
+        </nav>
+      </header>
+
+      <div class="hero-grid">
+        <div>
+          <span class="cap-badge">64 MiB SAFETY CAP · ZERO UNSAFE</span>
+          <h1>calco</h1>
+          <p class="lead">Pure-Blood technical &amp; legacy format toolkit for <strong>DXF</strong>, <strong>STL</strong>, <strong>OBJ</strong>, <strong>DBF</strong>, and <strong>RTF</strong> — outputting safe escaped SVG, CSV, JSON, and HTML.</p>
+          <div class="cmd">
+            <code id="install-cmd">blood pkg add github:tedin7/calco@v0.1.0</code>
+            <button type="button" data-copy="#install-cmd">Copy</button>
+          </div>
+          <div class="cmd">
+            <code id="skill-cmd">npx skills add tedin7/calco</code>
+            <button type="button" class="ghost" data-copy="#skill-cmd">Copy skill</button>
+          </div>
+        </div>
+        <div class="vid-box">
+          <video id="demo-video" autoplay loop muted playsinline preload="metadata" poster="site/share.png" aria-label="Animated DXF and RTF entities converting into clean blueprint SVG and HTML with 64 MiB safety cap badge">
+            <source src="site/demo.mp4" type="video/mp4">
+          </video>
+          <div class="vid-bar">
+            <span>DXF / RTF → SVG / HTML · $INSUNITS=4</span>
+            <button type="button" class="ghost" id="toggle-video">Pause</button>
+          </div>
+        </div>
+      </div>
+
+      <section id="preview">
+        <h2>01 // Live DXF Snippet → SVG Previewer</h2>
+        <div class="preset-row">
+          <button type="button" class="ghost active" data-preset="bracket">Mounting Bracket</button>
+          <button type="button" class="ghost" data-preset="floor">Room Plan</button>
+          <button type="button" class="ghost" data-preset="flange">Pipe Flange</button>
+        </div>
+        <div class="dxf-widget">
+          <div>
+            <textarea id="dxf-input" spellcheck="false" aria-label="ASCII DXF snippet input"></textarea>
+            <div style="display:flex;gap:8px;margin-top:8px;">
+              <button type="button" id="copy-svg">Copy SVG</button>
+              <span style="font-family:var(--mono);font-size:12px;color:var(--cyan);align-self:center;">Supports LINE, LWPOLYLINE, CIRCLE, ARC</span>
+            </div>
+          </div>
+          <div class="svg-stage">
+            <div id="dxf-svg-host"></div>
+            <div id="dxf-meta" class="stage-meta"></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="api">
+        <h2>02 // You Need | You Write</h2>
+        <table>
+          <thead><tr><th>You need</th><th>You write</th></tr></thead>
+          <tbody>
+            <tr><td>ASCII DXF → SVG (Y-flip, padded viewBox)</td><td><code>legacy_fmt.dxf_to_svg(dxf_text)?</code></td></tr>
+            <tr><td>DXF entity counts &amp; bounding box JSON</td><td><code>legacy_fmt.dxf_stats_json(dxf_text)?</code></td></tr>
+            <tr><td>Binary/ASCII STL metrics or STL ↔ OBJ</td><td><code>legacy_fmt.mesh_inspect_json(stl)?</code> / <code>stl_to_obj(stl)?</code></td></tr>
+            <tr><td>dBASE III/IV/V DBF → RFC 4180 CSV / JSON</td><td><code>legacy_fmt.dbf_to_csv(dbf, false)?</code> / <code>dbf_to_json(dbf, true)?</code></td></tr>
+            <tr><td>RTF → plain UTF-8 text or escaped HTML</td><td><code>legacy_fmt.rtf_to_text(rtf)?</code> / <code>rtf_to_html(rtf)?</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="agent">
+        <h2>03 // Send Your Agent</h2>
+        <div id="issues-list" class="issues"></div>
+      </section>
+
+      <footer>
+        <span>calco (`legacy_fmt`) · MIT License · Independent Blood package</span>
+        <span>
+          <a href="https://bloodpkg.org/pkg/tedin7/calco/">BloodPkg</a> ·
+          <a href="https://github.com/tedin7/calco/blob/main/docs/ROADMAP.md">Roadmap</a> ·
+          <a href="https://github.com/tedin7/calco/blob/main/JOIN.md">JOIN.md</a> ·
+          <a href="https://github.com/tedin7/calco/blob/main/SECURITY.md">Security</a>
+        </span>
+      </footer>
+    </div>
+  </div>
+
+  <script>
+  (function(){
+    document.addEventListener("click", function(e){
+      var b = e.target.closest("[data-copy]");
+      if (!b) return;
+      var el = document.querySelector(b.getAttribute("data-copy"));
+      if (el && navigator.clipboard) navigator.clipboard.writeText(el.textContent).catch(function(){});
+      var o = b.textContent; b.textContent = "Copied!"; setTimeout(function(){ b.textContent = o; }, 1300);
+    });
+    var vid = document.getElementById("demo-video"), tb = document.getElementById("toggle-video");
+    if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      vid.pause(); vid.removeAttribute("autoplay"); tb.textContent = "Play";
+    }
+    tb.addEventListener("click", function(){
+      if (vid.paused){ vid.play(); tb.textContent = "Pause"; } else { vid.pause(); tb.textContent = "Play"; }
+    });
+
+    var PRESETS = {
+      bracket: "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\nOUTLINE\n70\n1\n10\n0\n20\n0\n10\n140\n20\n0\n10\n140\n20\n55\n10\n70\n20\n55\n10\n70\n20\n100\n10\n0\n20\n100\n0\nCIRCLE\n8\nHOLES\n10\n34\n20\n66\n40\n16\n0\nCIRCLE\n8\nHOLES\n10\n108\n20\n28\n40\n10\n0\nLINE\n8\nAXIS\n10\n10\n20\n66\n11\n58\n21\n66\n0\nENDSEC",
+      floor: "0\nLWPOLYLINE\n8\nWALLS\n70\n1\n10\n0\n20\n0\n10\n120\n20\n0\n10\n120\n20\n80\n10\n0\n20\n80\n0\nLINE\n8\nPARTITIONS\n10\n60\n20\n0\n11\n60\n21\n52\n0\nLINE\n8\nPARTITIONS\n10\n60\n20\n52\n11\n120\n21\n52\n0\nARC\n8\nDOORS\n10\n60\n20\n52\n40\n18\n50\n0\n51\n90",
+      flange: "0\nCIRCLE\n8\nBODY\n10\n50\n20\n50\n40\n46\n0\nCIRCLE\n8\nBORE\n10\n50\n20\n50\n40\n20\n0\nCIRCLE\n8\nBOLTS\n10\n50\n20\n84\n40\n5\n0\nCIRCLE\n8\nBOLTS\n10\n84\n20\n50\n40\n5\n0\nCIRCLE\n8\nBOLTS\n10\n50\n20\n16\n40\n5\n0\nCIRCLE\n8\nBOLTS\n10\n16\n20\n50\n40\n5"
+    };
+
+    var inp = document.getElementById("dxf-input");
+    var host = document.getElementById("dxf-svg-host");
+    var meta = document.getElementById("dxf-meta");
+    var lastSvg = "";
+
+    function parseDXF(txt){
+      var lines = txt.split(/\r?\n/).map(function(s){ return s.trim(); });
+      var ents = [], i = 0;
+      while (i < lines.length - 1) {
+        if (lines[i] === "0") {
+          var kind = lines[i+1].toUpperCase();
+          if (["LINE","LWPOLYLINE","CIRCLE","ARC"].indexOf(kind) >= 0) {
+            var e = { kind: kind, vals: [], pts: [], closed: false, layer: "0" };
+            i += 2;
+            var curX = null;
+            while (i < lines.length - 1 && lines[i] !== "0") {
+              var code = parseInt(lines[i], 10), val = lines[i+1];
+              if (code === 8) e.layer = val;
+              else if (code === 70) e.closed = (parseInt(val, 10) & 1) === 1;
+              else if (code === 10) { curX = parseFloat(val); e.x1 = curX; }
+              else if (code === 20) { var y = parseFloat(val); e.y1 = y; if (kind === "LWPOLYLINE" && curX !== null) { e.pts.push([curX, y]); curX = null; } }
+              else if (code === 11) e.x2 = parseFloat(val);
+              else if (code === 21) e.y2 = parseFloat(val);
+              else if (code === 40) e.r = parseFloat(val);
+              else if (code === 50) e.a0 = parseFloat(val);
+              else if (code === 51) e.a1 = parseFloat(val);
+              i += 2;
+            }
+            ents.push(e); continue;
+          }
+        }
+        i++;
+      }
+      return ents;
+    }
+
+    function render(){
+      var ents = parseDXF(inp.value);
+      var minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+      function grow(x,y){ if (isFinite(x)&&isFinite(y)){ minX=Math.min(minX,x); maxX=Math.max(maxX,x); minY=Math.min(minY,y); maxY=Math.max(maxY,y); } }
+      ents.forEach(function(e){
+        if (e.kind === "LINE"){ grow(e.x1,e.y1); grow(e.x2,e.y2); }
+        else if (e.kind === "LWPOLYLINE"){ e.pts.forEach(function(p){ grow(p[0],p[1]); }); }
+        else if (e.kind === "CIRCLE" || e.kind === "ARC"){ grow(e.x1-e.r, e.y1-e.r); grow(e.x1+e.r, e.y1+e.r); }
+      });
+      if (!isFinite(minX)) {
+        host.innerHTML = ""; meta.textContent = "No supported DXF entities found."; lastSvg = ""; return;
+      }
+      var pad = Math.max(maxX - minX, maxY - minY, 10) * 0.08;
+      var vx = minX - pad, vy = minY - pad, vw = (maxX - minX) + pad*2, vh = (maxY - minY) + pad*2;
+      var sw = Math.max(vw, vh) * 0.012;
+      var shapes = ents.map(function(e){
+        // Y-flip to match calco dxf_to_svg
+        function fy(y){ return maxY + minY - y; }
+        if (e.kind === "LINE") return '<line x1="'+e.x1+'" y1="'+fy(e.y1)+'" x2="'+e.x2+'" y2="'+fy(e.y2)+'" stroke="#7dd3fc" stroke-width="'+sw.toFixed(2)+'"/>';
+        if (e.kind === "LWPOLYLINE" && e.pts.length) {
+          var d = e.pts.map(function(p,idx){ return (idx?"L":"M")+p[0]+" "+fy(p[1]); }).join(" ") + (e.closed?" Z":"");
+          return '<path d="'+d+'" fill="none" stroke="#e0f2fe" stroke-width="'+(sw*1.2).toFixed(2)+'"/>';
+        }
+        if (e.kind === "CIRCLE") return '<circle cx="'+e.x1+'" cy="'+fy(e.y1)+'" r="'+e.r+'" fill="none" stroke="#facc15" stroke-width="'+sw.toFixed(2)+'"/>';
+        if (e.kind === "ARC") {
+          var a0 = (e.a0||0)*Math.PI/180, a1 = (e.a1||90)*Math.PI/180;
+          var x0 = e.x1 + e.r*Math.cos(a0), y0 = fy(e.y1 + e.r*Math.sin(a0));
+          var x1 = e.x1 + e.r*Math.cos(a1), y1 = fy(e.y1 + e.r*Math.sin(a1));
+          var large = ((e.a1 - e.a0 + 360) % 360) > 180 ? 1 : 0;
+          return '<path d="M '+x0.toFixed(2)+' '+y0.toFixed(2)+' A '+e.r+' '+e.r+' 0 '+large+' 0 '+x1.toFixed(2)+' '+y1.toFixed(2)+'" fill="none" stroke="#facc15" stroke-width="'+sw.toFixed(2)+'"/>';
+        }
+        return "";
+      }).join("");
+      lastSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="'+vx.toFixed(1)+' '+vy.toFixed(1)+' '+vw.toFixed(1)+' '+vh.toFixed(1)+'">'+shapes+'</svg>';
+      host.innerHTML = lastSvg;
+      meta.textContent = ents.length + " entities · bbox " + (maxX-minX).toFixed(1) + " × " + (maxY-minY).toFixed(1) + " · Y-flipped viewBox";
+    }
+
+    inp.value = PRESETS.bracket;
+    render();
+    inp.addEventListener("input", render);
+    document.querySelectorAll("[data-preset]").forEach(function(b){
+      b.addEventListener("click", function(){
+        document.querySelectorAll("[data-preset]").forEach(function(x){ x.classList.remove("active"); });
+        b.classList.add("active"); inp.value = PRESETS[b.getAttribute("data-preset")]; render();
+      });
+    });
+    document.getElementById("copy-svg").addEventListener("click", function(){
+      if (!lastSvg) return;
+      if (navigator.clipboard) navigator.clipboard.writeText(lastSvg).catch(function(){});
+      var b = document.getElementById("copy-svg"); b.textContent = "SVG Copied!";
+      setTimeout(function(){ b.textContent = "Copy SVG"; }, 1300);
+    });
+
+    var fallback = [
+      { number: 3, title: "Add a WASM build & export smoke-test job to CI", html_url: "https://github.com/tedin7/calco/issues/3" },
+      { number: 2, title: "Add DXF POINT and ELLIPSE entity parsing and SVG rendering", html_url: "https://github.com/tedin7/calco/issues/2" },
+      { number: 1, title: "Add adversarial boundary tests across DXF, STL/OBJ, DBF, and RTF parsers", html_url: "https://github.com/tedin7/calco/issues/1" }
+    ];
+    function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;"); }
+    function paint(list){
+      var box = document.getElementById("issues-list"); box.innerHTML = "";
+      list.forEach(function(it){
+        var prompt = "Clone https://github.com/tedin7/calco and read JOIN.md, AGENTS.md, and docs/ROADMAP.md. Implement issue #" + it.number + ": \"" + it.title + "\". Keep src/ caps: [], zero unsafe, run blood check && blood test --release && blood lint, and open a PR.";
+        var d = document.createElement("div"); d.className = "issue";
+        d.innerHTML = '<div><a href="' + it.html_url + '" target="_blank" rel="noopener">#' + it.number + ' ' + esc(it.title) + '</a><div class="issue-sub">github.com/tedin7/calco</div></div>';
+        var b = document.createElement("button"); b.type = "button"; b.className = "ghost"; b.textContent = "Copy agent prompt";
+        b.addEventListener("click", function(){
+          if (navigator.clipboard) navigator.clipboard.writeText(prompt).catch(function(){});
+          b.textContent = "Copied!"; setTimeout(function(){ b.textContent = "Copy agent prompt"; }, 1300);
+        });
+        d.appendChild(b); box.appendChild(d);
+      });
+    }
+    paint(fallback);
+    fetch("https://api.github.com/repos/tedin7/calco/issues?state=open&per_page=10")
+      .then(function(r){ return r.ok ? r.json() : null; })
+      .then(function(d){ if (Array.isArray(d)) { var r = d.filter(function(x){ return !x.pull_request; }); if (r.length) paint(r); } }).catch(function(){});
+  })();
+  </script>
+</body>
+</html>
