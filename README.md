@@ -20,6 +20,15 @@
 
 Pure-Blood technical and legacy format toolkit for **DXF**, **STL**, **OBJ**, **DBF**, and **RTF**.
 
+<p align="center">
+  <a href="https://tedin7.github.io/calco/">
+    <picture>
+      <source srcset="site/demo.webp" type="image/webp">
+      <img src="site/headline.png" width="800" alt="calco live demo preview">
+    </picture>
+  </a>
+</p>
+
 - **Zero capabilities** (`caps: []`) in the core `legacy_fmt` package.
 - **Zero `unsafe`** and **zero FFI** in `src/`.
 - All FFI / WebAssembly exports live strictly in the separate `wasm/` package (`wasm_legacy_fmt`).
