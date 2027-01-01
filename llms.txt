@@ -1,0 +1,52 @@
+# calco
+
+> Pure-Blood (`caps: []`) technical and legacy format toolkit for DXF, binary/ASCII STL, Wavefront OBJ, dBASE DBF, and RTF with WebAssembly target.
+
+## Package
+
+- Repo: https://github.com/tedin7/calco
+- Packages: `legacy_fmt` (`v0.1.0`), `wasm_legacy_fmt` (`v0.1.0`)
+- Capabilities: `caps: []` (zero I/O, zero external dependencies)
+- License: MIT
+- Toolchain: Blood `0.0.28`
+
+## Install
+
+```sh
+blood pkg add github:tedin7/calco@v0.1.0
+```
+
+## Key API (`src/legacy_fmt.blood`)
+
+- `dxf_to_svg(input: str) -> str fails`
+- `dxf_stats_json(input: str) -> str fails`
+- `mesh_inspect_json(data: [u8]) -> str fails`
+- `stl_to_obj(data: [u8]) -> str fails`
+- `obj_to_stl(input: str) -> Vec<u8> fails`
+- `dbf_to_csv(data: [u8], include_deleted: bool) -> str fails`
+- `dbf_to_json(data: [u8], include_deleted: bool) -> str fails`
+- `rtf_to_text(input: str) -> str fails`
+- `rtf_to_html(input: str) -> str fails`
+
+Keyed `*_with_key` helpers for `std.sys.Random` callers exist on `legacy_fmt.dxf` and `legacy_fmt.mesh3d`.
+
+## WASM Build
+
+```sh
+blood build wasm_legacy_fmt --target wasm32-unknown-unknown --emit cdylib -o dist/blood_legacy_fmt.wasm
+```
+
+## Development
+
+```sh
+blood check --all-errors
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+```
+
+## Docs
+
+- [JOIN.md](JOIN.md): coding-agent onboarding and contributor workflow
+- [docs/ROADMAP.md](docs/ROADMAP.md): current formats and roadmap
+- [CONTRIBUTING.md](CONTRIBUTING.md): contribution guidelines and PR checklist
+- [README.md](README.md): format specs, limits, and WASM ABI

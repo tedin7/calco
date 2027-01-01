@@ -1,6 +1,9 @@
 # calco
 
+[![CI](https://github.com/tedin7/calco/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/calco/actions/workflows/ci.yml)
 [![BloodPkg](https://bloodpkg.org/badge/tedin7/calco.svg)](https://bloodpkg.org/pkg/tedin7/calco/)
+
+[Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [llms.txt](llms.txt)
 
 Pure-Blood technical and legacy format toolkit for **DXF**, **STL**, **OBJ**, **DBF**, and **RTF**.
 
