@@ -1,3 +1,4 @@
 Workspace {
     members: [".", "wasm"]
+    toolchain: "0.0.30"
 }
